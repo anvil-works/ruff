@@ -1,7 +1,11 @@
 import { visitForm, components } from './forms.mjs';
-import { renameNames, validRenameName, symbols, itemFacts, apiCalls } from './dist/compat/anvil_ty_compat.js';
+import { renameNames, validRenameName, symbols, itemFacts, apiCalls, callFacts, moveImports } from './dist/compat/anvil_ty_compat.js';
 
 const rangeKey = range => `${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}`;
+// Ty represents a module definition as the start of its source file.
+const isModuleDefinition = ({ range }) => range.start.line === 0 && range.start.character === 0 &&
+    range.end.line === 0 && range.end.character === 0;
+
 
 // Unknown metadata may contain a reference to the renamed resource/member.
 // Read-only analysis can use fallbacks; a complete rename cannot omit it.
@@ -143,8 +147,8 @@ export function renameComponent({ formUri, componentName, newName }, context) {
     return edit;
 }
 
-function extendFormResources(edit, context, sourceUris) {
-    const { root, files, rename, api } = context;
+function planFormResourceEdits(edit, context, editable) {
+    const { root, files, rename } = context;
     const forms = context.forms;
     const renamed = forms.flatMap(form => {
         const resource = edit.resourceRenames.find(resource => resource.uri === form.uri);
@@ -161,7 +165,7 @@ function extendFormResources(edit, context, sourceUris) {
     }
     const originalEdit = (target, newName) => {
         if (target.uri.startsWith(new URL(`${root}/.anvil/`, 'file:///').href)) return;
-        if (!sourceUris.includes(target.uri)) throw new Error('Rename requires a read-only source edit');
+        if (!editable.has(target.uri)) throw new Error('Rename requires a read-only source edit');
         appendEdit(edit, target.uri, target.range, newName);
     };
     for (const form of renamed) {
@@ -212,11 +216,11 @@ function extendFormResources(edit, context, sourceUris) {
     for (const form of forms) {
         const field = (componentName, path, before, after) => {
             if (!after || after === before) return;
-            if (!sourceUris.includes(form.uri)) throw new Error('Rename requires a read-only Form metadata edit');
+            if (!editable.has(form.uri)) throw new Error('Rename requires a read-only Form metadata edit');
             (edit.formEdits ??= []).push({ formUri: form.uri, componentName, path, before, after });
         };
         const local = form.uri.startsWith(new URL(`${root}/client_code/`, 'file:///').href);
-        visitForm(form.data, (node, path, componentName) => {
+        const rewriteNode = (node, path, componentName) => {
             const type = node.type;
             const after = typeof type === 'string' && type.startsWith('form:')
                 ? (local && formNames.has(type.slice(5)) ? 'form:' + formNames.get(type.slice(5)) : undefined)
@@ -226,19 +230,52 @@ function extendFormResources(edit, context, sourceUris) {
                 const value = node.properties?.[property];
                 field(componentName, [...path, 'properties', property], value, rewrite(value, local));
             }
-        });
+        };
+        visitForm(form.data, rewriteNode);
+        // Slot defaults are source fields rather than named components of the host.
+        function slotTemplate(node, path) {
+            rewriteNode(node, path, null);
+            for (const [index, child] of (node.components ?? []).entries())
+                slotTemplate(child, [...path, 'components', index]);
+        }
+        for (const [name, slot] of Object.entries(form.data.slots ?? {}))
+            if (slot.template) slotTemplate(slot.template, ['slots', name, 'template']);
         for (const [index, property] of (form.data.properties ?? []).entries())
             if (property.type === 'form') field(null, ['properties', index, 'default_value'], property.default_value, rewrite(property.default_value, local));
     }
+    return rewrite;
+}
+
+// render_form forwards its keyword arguments to the Form constructor.
+const formNameKeywordByApi = { open_form: 'form', load_form: 'form_name', render_form: null };
+const formNameKeywords = new Set(Object.values(formNameKeywordByApi).filter(Boolean));
+
+function planFormCallEdits(edit, context, editable, rewrite, { moving = false } = {}) {
+    const { root, files, api } = context;
     for (const [path, source] of files) {
         if (!path.endsWith('.py')) continue;
         const uri = new URL(path, 'file:///').href;
-        for (const call of JSON.parse(apiCalls(source))) {
-            const after = rewrite(call.value, path.startsWith(`${root}/client_code/`));
-            if (after && api(uri, call.position) === 'open_form') {
-                if (!sourceUris.includes(uri)) throw new Error('Rename requires a read-only source edit');
-                appendEdit(edit, uri, call.literalRange, JSON.stringify(after));
+        for (const { position, values } of JSON.parse(callFacts(source)).arguments) {
+            const positional = values.find(value => value.index === 0);
+            const possibleFormArguments = positional ? [positional] :
+                values.filter(value => formNameKeywords.has(value.keyword));
+            // Skip Ty lookup for calls whose arguments cannot name a moved or renamed Form.
+            if (!possibleFormArguments.some(value => rewrite(value.literal?.value, true))) continue;
+            const name = api(uri, position);
+            if (!Object.hasOwn(formNameKeywordByApi, name)) continue;
+            const keyword = formNameKeywordByApi[name];
+            const argument = positional ?? (keyword ? values.find(value => value.keyword === keyword) : undefined);
+            const literal = argument?.literal;
+            // Keep the existing rename scope for bare open_form names. Moves
+            // also account for dependencies that call open_form in the running app.
+            const allowAppLocalName = name !== 'open_form' || moving || path.startsWith(`${root}/client_code/`);
+            const after = rewrite(literal?.value, allowAppLocalName);
+            if (!after) continue;
+            if (!editable.has(uri)) {
+                if (moving) throw new MovePythonBlocked(root, path, literal.literalRange.start, `This ${name} reference is in a read-only file.`);
+                throw new Error('Rename requires a read-only source edit');
             }
+            appendEdit(edit, uri, literal.literalRange, JSON.stringify(after));
         }
     }
 }
@@ -283,16 +320,264 @@ export function renameResource({ uri, newName, sourceUris }, context) {
             .flatMap(name => context.rename(source, name.range.start, newName))
             .filter(location => location.uri === source).map(location => rangeKey(location.range)));
         const edits = names.filter(name => !name.alias && name.name === oldName && (name.imported || !protectedAliases.has(rangeKey(name.range))) &&
-            definitions(source, name.range.start).some(target => target.uri === uri &&
-                target.range.start.line === 0 && target.range.start.character === 0 && target.range.end.line === 0 && target.range.end.character === 0))
+            definitions(source, name.range.start).some(target => target.uri === uri && isModuleDefinition(target)))
             .map(name => ({ range: name.range, newText: newName }));
         if (edits.length) {
             if (!sourceUris.includes(source)) throw new Error('Rename requires a read-only source edit');
             edit.documentChanges.push({ textDocument: { uri: source, version: null }, edits });
         }
     }
-    extendFormResources(edit, context, sourceUris);
+    const editable = new Set(sourceUris);
+    const rewrite = planFormResourceEdits(edit, context, editable);
+    planFormCallEdits(edit, context, editable, rewrite);
     return edit;
+}
+
+function relativeImport(from, target) {
+    const parts = from.split('.');
+    const to = target.split('.');
+    let shared = 0;
+    while (shared < parts.length && parts[shared] === to[shared]) shared++;
+    return shared ? '.'.repeat(parts.length - shared + 1) + to.slice(shared).join('.') : target;
+}
+
+const parentModule = name => name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : '';
+
+function resolveRelative(owner, level, module) {
+    const parts = owner?.split('.');
+    if (!parts || level > parts.length) return;
+    return [...parts.slice(0, parts.length - level + 1), ...(module ? [module] : [])].join('.');
+}
+
+/** Preserve the targets of static imports when their source or destination moves. */
+export function moveResource({ uri, destination, sourceUris }, context) {
+    requireFormMetadata(context);
+    const { root, files } = context;
+    const editable = new Set(sourceUris.filter(source => !source.includes('/.anvil/')));
+    const path = decodeURIComponent(new URL(uri).pathname);
+    const codeRoot = ['client_code', 'server_code'].map(name => `${root}/${name}`)
+        .find(prefix => path.startsWith(prefix + '/'));
+    if (!codeRoot || !editable.has(uri) || !files.has(path) || !path.endsWith('.py'))
+        throw new Error('Move requires an editable original app resource');
+    const isPackage = path.endsWith('/__init__.py');
+    const nameFor = (file, base) => file.slice(base.length + 1).replace(/(?:\/__init__)?\.py$/, '').replaceAll('/', '.');
+    const before = nameFor(path, codeRoot);
+    if (path === codeRoot + '/__init__.py' || before === destination || destination.startsWith(before + '.') ||
+        !destination.split('.').every(validRenameName) || destination.split('.').at(-1) !== before.split('.').at(-1))
+        throw new Error('Invalid resource move destination');
+    const stem = codeRoot + '/' + before.replaceAll('.', '/');
+    const next = '/' + destination.replaceAll('.', '/');
+    const targetParent = (codeRoot + next).slice(0, (codeRoot + next).lastIndexOf('/'));
+    // The IDE validates the destination in its tree. An empty implicit folder
+    // has no initializer in the analysis snapshot until it gains a resource.
+    if (['client_code', 'server_code'].some(kind => [...files.keys()].some(file => {
+        const target = `${root}/${kind}${next}`;
+        return file === target + '.py' || file.startsWith(target + '/');
+    }))) throw new Error('Move destination is in use');
+
+    const resourceRenames = [...editable].flatMap(source => {
+        const file = decodeURIComponent(new URL(source).pathname);
+        if (isPackage ? !file.startsWith(stem + '/') : file !== path) return [];
+        const oldName = nameFor(file, codeRoot);
+        return [{ uri: source, oldName, newName: destination + oldName.slice(before.length) }];
+    });
+    const edit = { documentChanges: [], resourceRenames };
+    const rewrite = planFormResourceEdits(edit, context, editable);
+    let pythonUpdateBlocked;
+    try {
+        planMoveImports(edit, context, { editable, before, destination, isPackage, stem, codeRoot, targetParent });
+        planFormCallEdits(edit, context, editable, rewrite, { moving: true });
+    } catch (error) {
+        if (!(error instanceof MovePythonBlocked)) throw error;
+        // The alternative is a move with no Python edits, even if some imports
+        // were successfully planned before this one was found.
+        edit.documentChanges = [];
+        pythonUpdateBlocked = error.blocker;
+    }
+    return { edit, pythonUpdateBlocked };
+}
+
+class MovePythonBlocked extends Error {
+    constructor(root, file, position, message) {
+        super(message);
+        this.blocker = { file: file.startsWith(root + '/') ? file.slice(root.length + 1) : file,
+            line: position.line + 1, message };
+    }
+}
+
+function planMoveImports(edit, context, { editable, before, destination, isPackage, stem, codeRoot, targetParent }) {
+    const { root, files, definitions } = context;
+    const moving = new Map(edit.resourceRenames.map(item => [item.uri, item]));
+    const appPackage = context.configs[root].package_name ?? 'main_app_package';
+    const oldPrefix = appPackage + '.' + before;
+    const newPrefix = appPackage + '.' + destination;
+    const relocate = name => name === oldPrefix || (isPackage && name.startsWith(oldPrefix + '.'))
+        ? newPrefix + name.slice(oldPrefix.length)
+        : name;
+    // Implicit ancestor folders exist only while they contain an editable resource.
+    // Moving their last resource removes their synthetic __init__.py from the app.
+    const vanishingImplicit = new Map();
+    const remainingPaths = [...editable]
+        .filter(uri => !moving.has(uri))
+        .map(uri => decodeURIComponent(new URL(uri).pathname));
+    for (let ancestor = parentModule(before); ancestor; ancestor = parentModule(ancestor)) {
+        const ancestorDir = `${codeRoot}/${ancestor.replaceAll('.', '/')}`;
+        const ancestorInit = `${ancestorDir}/__init__.py`;
+        const ancestorUri = new URL(ancestorInit, 'file:///').href;
+        if (editable.has(ancestorUri) || destination.startsWith(ancestor + '.')) continue;
+        if (!remainingPaths.some(file => file.startsWith(ancestorDir + '/')))
+            vanishingImplicit.set(`${appPackage}.${ancestor}`, ancestorInit);
+    }
+    // Initializers can load the moved module through another file and then
+    // overwrite its package attribute; `import Pkg.Dest.Mod as alias` reads that
+    // attribute. Avoid guessing which initializer imports cause this at runtime.
+    let destinationMayShadowModule = false;
+    for (let dir = targetParent; dir.length >= codeRoot.length; dir = dir.slice(0, dir.lastIndexOf('/'))) {
+        const source = files.get(dir + '/__init__.py');
+        if (source && JSON.parse(moveImports(source)).length) {
+            destinationMayShadowModule = true;
+            break;
+        }
+    }
+    const shadowingMessage = 'Imports in the destination package could change what this import refers to.';
+    const serverCode = `${root}/server_code`;
+    const hasServerOverride = name => {
+        for (let path = serverCode + '/' + name.replaceAll('.', '/'); path.length > serverCode.length;
+            path = path.slice(0, path.lastIndexOf('/'))) {
+            if (files.has(path + '.py') || files.has(path + '/__init__.py')) return true;
+        }
+        return false;
+    };
+    // Client modules can also be imported by server code, where these paths
+    // may resolve differently. Rewriting one source would affect both runtimes.
+    const serverOverride = codeRoot === `${root}/client_code` && (hasServerOverride(before) || hasServerOverride(destination));
+    // Package Forms own their own _anvil_designer module, and file Forms inside a
+    // moving package move with it. Only standalone file Forms need per-template moves.
+    const movedTemplates = new Map();
+    for (const form of context.forms) {
+        const resource = moving.get(form.uri);
+        if (!resource || form.uri.endsWith('/__init__.py')) continue;
+        const oldPackage = parentModule(appPackage + '.' + resource.oldName);
+        const newPackage = parentModule(appPackage + '.' + resource.newName);
+        const oldDesignerModule = oldPackage + '._anvil_designer';
+        if (relocate(oldDesignerModule) !== oldDesignerModule) continue;
+        if (!movedTemplates.has(oldDesignerModule)) movedTemplates.set(oldDesignerModule, new Map());
+        movedTemplates.get(oldDesignerModule).set(resource.oldName.split('.').at(-1) + 'Template', newPackage + '._anvil_designer');
+    }
+    for (const [file, source] of files) {
+        if (!file.endsWith('.py')) continue;
+        const sourceUri = new URL(file, 'file:///').href;
+        const blocked = (position, message) => {
+            throw new MovePythonBlocked(root, file, position, message);
+        };
+        const resource = moving.get(sourceUri);
+        const newModule = resource && appPackage + '.' + resource.newName;
+        const matchesMovedModule = (position, target) => {
+            const resolved = definitions(sourceUri, position);
+            if (!resolved.length) blocked(position, `Cannot verify what the import of ${target} refers to.`);
+            const matches = definition => {
+                if (!isModuleDefinition(definition) || !definition.uri.startsWith('file:')) return false;
+                if (appPackage + '.' + moving.get(definition.uri)?.oldName === target) return true;
+                const path = decodeURIComponent(new URL(definition.uri).pathname);
+                const suffix = target.slice(oldPrefix.length).replaceAll('.', '/');
+                // Implicit package initializers and generated Designer modules
+                // relocate with the package but are not stored resources.
+                return isPackage && target.startsWith(oldPrefix + '.') && (
+                    path === stem + suffix + '/__init__.py' && files.has(path) ||
+                    target.endsWith('._anvil_designer') &&
+                    path === `${root}/.anvil/analysis/client/${target.replaceAll('.', '/')}.pyi`
+                );
+            };
+            if (!resolved.some(matches)) return false;
+            if (!resolved.every(matches)) blocked(position, `The import of ${target} has more than one possible target.`);
+            return true;
+        };
+        const checkVanishingImport = (position, target) => {
+            const initPath = vanishingImplicit.get(target);
+            if (!initPath) return;
+            const resolved = definitions(sourceUri, position);
+            const matchesInit = definition => isModuleDefinition(definition) &&
+                definition.uri.startsWith('file:') &&
+                decodeURIComponent(new URL(definition.uri).pathname) === initPath;
+            if (!resolved.length || resolved.some(matchesInit))
+                blocked(position, 'Moving the last item removes this implicit folder.');
+        };
+        const localRoot = ['client_code', 'server_code'].map(kind => `${root}/${kind}`)
+            .find(base => file.startsWith(base + '/'));
+        const oldImporterPackage = localRoot && [appPackage, file.slice(localRoot.length + 1, file.lastIndexOf('/') + 1)
+            .replace(/\/$/, '').replaceAll('/', '.')].filter(Boolean).join('.');
+        const newImporterPackage = newModule
+            ? (file.endsWith('/__init__.py') ? newModule : parentModule(newModule))
+            : oldImporterPackage;
+        const change = (range, newText) => {
+            if (!editable.has(sourceUri)) blocked(range.start, 'This import is in a read-only file.');
+            if (serverOverride) blocked(range.start, 'A module or package in server code can change how this import resolves.');
+            appendEdit(edit, sourceUri, range, newText);
+        };
+        for (const { module, position, range, aliased, level, bindings, statementRange, hasComment } of JSON.parse(moveImports(source))) {
+            if (!bindings) {
+                if (movedTemplates.has(module))
+                    blocked(position, 'Import the Form’s Designer template by name so it can be moved separately.');
+                checkVanishingImport(position, module);
+                const target = relocate(module);
+                if (target === module || !matchesMovedModule(position, module)) continue;
+                if (!aliased) blocked(position, `The import ${module} needs an alias before it can be updated.`);
+                if (destinationMayShadowModule) blocked(position, shadowingMessage);
+                change(range, target);
+                continue;
+            }
+            const relative = level > 0;
+            // Only use the main app's lexical package for its own sources.
+            const oldImportModule = relative ? resolveRelative(oldImporterPackage, level, module) : module;
+            if (!oldImportModule) continue;
+            if (oldImportModule === parentModule(oldPrefix) && bindings.some(binding => binding.name === '*'))
+                blocked(range.start, 'This wildcard import can include the module being moved.');
+            let newImportModule = oldImportModule;
+            const relocatedModule = relocate(oldImportModule);
+            // Relative dots-only imports inside a moving file have no module token to look up in Ty.
+            if (relocatedModule !== oldImportModule && ((resource && relative) || (position && matchesMovedModule(position, oldImportModule))))
+                newImportModule = relocatedModule;
+            // File Forms share a generated module with other Forms in their
+            // package. Move the named template, not the whole module.
+            const templates = movedTemplates.get(oldImportModule);
+            if (templates) {
+                if (bindings.some(binding => binding.name === '*'))
+                    blocked(range.start, 'Import the Form’s Designer template by name so it can be moved separately.');
+                const templateModules = new Set(bindings.map(binding => templates.get(binding.name) ?? oldImportModule));
+                if (templateModules.size !== 1)
+                    blocked(range.start, 'The Designer template needs its own import statement.');
+                [newImportModule] = templateModules;
+            } else if (bindings.some(binding => movedTemplates.has(oldImportModule + '.' + binding.name))) {
+                blocked(range.start, 'Import the Form’s Designer template by name so it can be moved separately.');
+            }
+            const movedBinding = bindings.find(binding => {
+                const child = oldImportModule + '.' + binding.name;
+                const relocatedChild = relocate(child);
+                // Keep `from . import Row` when both parent and child move together.
+                return relocatedChild !== child && parentModule(relocatedChild) !== newImportModule &&
+                    matchesMovedModule(binding.position, child);
+            });
+            if (movedBinding) {
+                if (destinationMayShadowModule) blocked(movedBinding.position, shadowingMessage);
+                if (bindings.length !== 1) blocked(range.start, 'This import needs to be split into separate statements.');
+                if (hasComment) blocked(range.start, 'This import contains a comment that cannot be preserved automatically.');
+                // A from-import can bind an attribute from the destination's
+                // __init__.py instead of loading the moved submodule.
+                change(statementRange, `import ${relocate(oldImportModule + '.' + movedBinding.name)} as ${movedBinding.alias ?? movedBinding.name}`);
+                continue;
+            }
+            for (const binding of bindings) checkVanishingImport(binding.position, oldImportModule + '.' + binding.name);
+            if (vanishingImplicit.has(newImportModule)) {
+                if (position) checkVanishingImport(position, newImportModule);
+                else blocked(range.start, 'Moving the last item removes this implicit folder.');
+            }
+            const currentTarget = relative ? resolveRelative(newImporterPackage, level, module) : oldImportModule;
+            if (currentTarget !== newImportModule) {
+                // `moveImports` starts `range` right after `from`, consuming any space before the module/dots.
+                change(range, ' ' + (relative ? relativeImport(newImporterPackage, newImportModule) : newImportModule));
+            }
+        }
+    }
 }
 
 

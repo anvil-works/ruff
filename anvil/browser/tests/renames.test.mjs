@@ -9,6 +9,193 @@ function applyEdits(source, edits) {
     return source;
 }
 
+test('moving a Form package preserves incoming and outgoing imports and Form references', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const uri = 'file:///app/client_code/Checkout/__init__.py';
+        const files = {
+            '/app/anvil.yaml': 'package_name: Shop\nstartup_form: Checkout\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Checkout/__init__.py': 'from ._anvil_designer import CheckoutTemplate\nfrom ..Shared import money\nfrom .Row import value\nclass Checkout(CheckoutTemplate): pass\n',
+            '/app/client_code/Checkout/form_template.yaml': 'class_name: Checkout\ncontainer: {type: ColumnPanel}\n',
+            '/app/client_code/Checkout/Row.py': 'value = 1\n',
+            '/app/client_code/Checkout/Implicit/__init__.py': '',
+            '/app/client_code/Checkout/Implicit/Line.py': '',
+            '/app/client_code/Features/__init__.py': 'Checkout = 42\n',
+            '/app/client_code/Shared.py': 'money = 42\n',
+            '/app/client_code/Main.py': 'from .Checkout import Checkout as Screen\nfrom . import Checkout as package\nimport Shop.Checkout as checkout\nimport Shop.Checkout.Implicit as implicit\nfrom Shop.Checkout._anvil_designer import CheckoutTemplate\n',
+            '/app/client_code/Main.yaml': 'container: {type: ColumnPanel}\ncomponents: [{type: Shop.Checkout, name: checkout}]\n',
+        };
+        const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files });
+        try {
+            const sourceUris = Object.keys(files).filter(path => path.endsWith('.py') && !path.endsWith('/Implicit/__init__.py'))
+                .map(path => 'file://' + path);
+            const move = { uri, destination: 'Features.Checkout', sourceUris };
+            const { result: { edit } } = await session.query('anvil/moveResource', move);
+            await session.updateFiles({
+                '/app/client_code/__init__.py': 'from .Checkout import Checkout\n',
+                '/app/client_code/Main.py': 'from . import Checkout\nCheckout()\n',
+            });
+            const { result: reexport } = await session.query('anvil/moveResource', move);
+            await session.updateFiles({ '/app/client_code/__init__.py': '' });
+            await session.updateFiles({ '/app/client_code/Main.py': 'import Shop.Checkout\nShop.Checkout.Checkout()\n' });
+            const { result: fallback } = await session.query('anvil/moveResource', move);
+            await session.updateFiles({
+                '/app/client_code/Features/__init__.py': 'from ..Checkout import Checkout\n',
+                '/app/client_code/Main.py': 'from . import Checkout as package\npackage.Checkout()\n',
+            });
+            const { result: destinationReexport } = await session.query('anvil/moveResource', move);
+            await session.updateFiles({
+                '/app/client_code/Main.py': 'import Shop.Checkout as package\npackage.Checkout()\n',
+            });
+            const { result: aliasedReexport } = await session.query('anvil/moveResource', move);
+            const facade = '/app/client_code/Features/facade.py';
+            await session.updateFiles({
+                '/app/client_code/Features/__init__.py': 'from .facade import screen as Checkout\n',
+                [facade]: 'from ..Checkout import Checkout as screen\n',
+            });
+            const { result: facadeReexport } = await session.query('anvil/moveResource', {
+                ...move, sourceUris: [...sourceUris, 'file://' + facade],
+            });
+            await session.updateFiles({
+                '/app/client_code/Features/__init__.py': 'from . import facade\nCheckout = facade.screen\n',
+            });
+            const { result: facadeAssignment } = await session.query('anvil/moveResource', {
+                ...move, sourceUris: [...sourceUris, 'file://' + facade],
+            });
+
+            const looseForm = '/app/client_code/Loose.py';
+            const designerImport = 'from Shop._anvil_designer import LooseTemplate\n';
+            await session.updateFiles({
+                '/app/client_code/Features/__init__.py': files['/app/client_code/Features/__init__.py'],
+                [facade]: null,
+                '/app/client_code/Main.py': designerImport,
+                [looseForm]: designerImport + 'class Loose(LooseTemplate): pass\n',
+                '/app/client_code/Loose.yaml': 'container: {type: ColumnPanel}\n',
+            });
+            const { result: fileForm } = await session.query('anvil/moveResource', {
+                uri: 'file://' + looseForm, destination: 'Features.Loose', sourceUris: [...sourceUris, 'file://' + looseForm],
+            });
+            const serverOverride = '/app/server_code/Checkout/__init__.py';
+            await session.updateFiles({
+                '/app/client_code/Main.py': 'from .Checkout import Checkout as Screen\n',
+                [serverOverride]: 'class Checkout: pass\n',
+            });
+            const { result: runtimeConflict } = await session.query('anvil/moveResource', {
+                ...move, sourceUris: [...sourceUris, 'file://' + serverOverride],
+            });
+            await session.updateFiles({
+                [serverOverride]: null,
+                '/app/client_code/__init__.py': "__all__ = ['Checkout']\n",
+                '/app/client_code/Main.py': 'from Shop import *\npackage = Checkout\n',
+            });
+            const { result: wildcardImport } = await session.query('anvil/moveResource', move);
+            await session.updateFiles({ '/app/client_code/__init__.py': '' });
+            const dependency = '/app/.anvil/deps/LIB';
+            const launcher = dependency + '/client_code/launcher.py';
+            await session.updateFiles({
+                '/app/client_code/Main.py': files['/app/client_code/Main.py'],
+                '/app/.anvil/dependencies.json': JSON.stringify({ roots: [dependency], ids: { LIB: dependency } }),
+                [dependency + '/anvil.yaml']: 'package_name: Widgets\n',
+                [launcher]: 'from anvil import open_form\nopen_form("Checkout")\n',
+            });
+            const { result: readOnly } = await session.query('anvil/moveResource', {
+                ...move, sourceUris: [...sourceUris, 'file://' + launcher],
+            });
+            await session.updateFiles({ '/app/client_code/Features/Checkout.py': '' });
+            const collision = await session.query('anvil/moveResource', move).then(() => null, error => String(error));
+            return { edit, files, uri, fallback, collision, reexport, readOnly, destinationReexport, aliasedReexport,
+                facadeReexport, facadeAssignment, fileForm, runtimeConflict, wildcardImport };
+        } finally { session.dispose(); }
+    });
+    const { edit, files, uri } = result;
+    const updated = path => applyEdits(files[new URL(path).pathname],
+        edit.documentChanges.find(change => change.textDocument.uri === path)?.edits ?? []);
+    assert.equal(updated(uri), 'from ._anvil_designer import CheckoutTemplate\nfrom ...Shared import money\nfrom .Row import value\nclass Checkout(CheckoutTemplate): pass\n');
+    assert.equal(updated('file:///app/client_code/Main.py'), 'from .Features.Checkout import Checkout as Screen\nimport Shop.Features.Checkout as package\nimport Shop.Features.Checkout as checkout\nimport Shop.Features.Checkout.Implicit as implicit\nfrom Shop.Features.Checkout._anvil_designer import CheckoutTemplate\n');
+    assert.deepEqual(edit.resourceRenames.map(({ oldName, newName }) => [oldName, newName]), [
+        ['Checkout', 'Features.Checkout'], ['Checkout.Row', 'Features.Checkout.Row'],
+        ['Checkout.Implicit.Line', 'Features.Checkout.Implicit.Line'],
+    ]);
+    assert(edit.formEdits.some(field => field.before === 'Shop.Checkout' && field.after === 'Shop.Features.Checkout'));
+    assert(edit.configEdits.some(field => field.before === 'Checkout' && field.after === 'Features.Checkout'));
+    assert.deepEqual(result.fallback.pythonUpdateBlocked, {
+        file: 'client_code/Main.py',
+        line: 1,
+        message: 'The import Shop.Checkout needs an alias before it can be updated.',
+    });
+    assert.deepEqual(result.fallback.edit, { ...edit, documentChanges: [] });
+    assert.match(result.collision, /Move destination is in use/);
+    assert.match(result.readOnly.pythonUpdateBlocked.message, /read-only file/);
+    assert.equal(result.readOnly.pythonUpdateBlocked.line, 2);
+    assert.deepEqual(result.readOnly.edit, result.fallback.edit);
+    assert.match(result.runtimeConflict.pythonUpdateBlocked?.message ?? '', /server code/);
+    assert.deepEqual(result.runtimeConflict.edit, result.fallback.edit);
+    assert.match(result.wildcardImport.pythonUpdateBlocked?.message ?? '', /wildcard/);
+    assert.deepEqual(result.wildcardImport.edit, result.fallback.edit);
+    for (const plan of [result.destinationReexport, result.aliasedReexport, result.facadeReexport, result.facadeAssignment]) {
+        assert.match(plan.pythonUpdateBlocked?.message ?? '', /destination package/);
+        assert.deepEqual(plan.edit, result.fallback.edit);
+    }
+    assert.equal(result.fileForm.pythonUpdateBlocked, undefined);
+    for (const file of ['/Main.py', '/Loose.py']) {
+        const change = result.fileForm.edit.documentChanges.find(change => change.textDocument.uri.endsWith(file));
+        assert.equal(applyEdits('from Shop._anvil_designer import LooseTemplate\n', change.edits),
+            'from Shop.Features._anvil_designer import LooseTemplate\n');
+    }
+    assert(!result.reexport.edit.documentChanges.some(change => change.textDocument.uri.endsWith('/Main.py')));
+    const root = result.reexport.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/client_code/__init__.py'));
+    assert.equal(applyEdits('from .Checkout import Checkout\n', root.edits), 'from .Features.Checkout import Checkout\n');
+}));
+
+test('moving a Form updates literal PDF and route Form names', () => withBrowser(async page => {
+    const source = [
+        'from anvil.pdf import PDFRenderer, render_form as pdf',
+        'from anvil.server import AppResponder',
+        'pdf("Home", "Home", form_name="Home")',
+        'PDFRenderer().render_form("Home")',
+        'AppResponder().load_form("Home", "Home")',
+        'AppResponder().load_form(form="Home", form_name="Home")',
+        'name = "Home"',
+        'AppResponder().load_form(name, title="Home")',
+        'pdf(form_name="Home")',
+        'def load_form(form_name): pass',
+        'load_form(form_name="Home")',
+    ].join('\n');
+    const updated = await page.evaluate(async source => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const uri = 'file:///app/client_code/Home.py';
+        const caller = 'file:///app/server_code/report.py';
+        const session = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Shop\n',
+            '/app/client_code/Home.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
+            '/app/client_code/Home.yaml': 'container: {type: ColumnPanel}\n',
+            '/app/client_code/Features/__init__.py': '',
+            '/app/server_code/report.py': source,
+        } });
+        try {
+            return (await session.query('anvil/moveResource', {
+                uri, destination: 'Features.Home', sourceUris: [uri, caller],
+            })).result;
+        } finally { session.dispose(); }
+    }, source);
+    assert.equal(updated.pythonUpdateBlocked, undefined);
+    const caller = updated.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/report.py'));
+    assert.equal(applyEdits(source, caller?.edits ?? []), [
+        'from anvil.pdf import PDFRenderer, render_form as pdf',
+        'from anvil.server import AppResponder',
+        'pdf("Features.Home", "Home", form_name="Home")',
+        'PDFRenderer().render_form("Features.Home")',
+        'AppResponder().load_form("Features.Home", "Home")',
+        'AppResponder().load_form(form="Home", form_name="Features.Home")',
+        'name = "Home"',
+        'AppResponder().load_form(name, title="Home")',
+        'pdf(form_name="Home")',
+        'def load_form(form_name): pass',
+        'load_form(form_name="Home")',
+    ].join('\n'));
+}));
+
 test('rename preparation rejects readonly API members while preserving local aliases and Designer components', () => withBrowser(async page => {
     const result = await page.evaluate(async () => {
         const { BrowserAnalysisSession } = await import('/session.mjs');
@@ -324,3 +511,76 @@ test('promoting an anonymous component updates decorators in subclasses', () => 
     });
     assert(result.documentChanges.some(change => change.textDocument.uri.endsWith('/child.py') && change.edits.some(edit => edit.newText === '"submit"')));
 }));
+
+test('moving blocks on unverifiable spaced dotted imports and vanishing implicit parent folders', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const spaced = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Shop\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Home/__init__.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
+            '/app/client_code/Home/form_template.yaml': 'class_name: Home\ncontainer: {type: ColumnPanel}\n',
+            '/app/client_code/Home/Sub.py': 'value = 1\n',
+            '/app/client_code/Dest/__init__.py': '',
+            '/app/client_code/Main.py': 'from Shop . Home . Sub import value\n',
+        } });
+        let spacedPlan;
+        try {
+            spacedPlan = (await spaced.query('anvil/moveResource', {
+                uri: 'file:///app/client_code/Home/__init__.py',
+                destination: 'Dest.Home',
+                sourceUris: [
+                    'file:///app/client_code/Home/__init__.py',
+                    'file:///app/client_code/Home/Sub.py',
+                    'file:///app/client_code/Dest/__init__.py',
+                    'file:///app/client_code/Main.py',
+                ],
+            })).result;
+        } finally { spaced.dispose(); }
+
+        const implicitParent = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Shop\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Old/__init__.py': '',
+            '/app/client_code/Old/Child.py': 'value = 1\n',
+            '/app/client_code/Dest/__init__.py': '',
+            '/app/server_code/__init__.py': '',
+            '/app/server_code/api.py': 'import Shop.Old as old\nfrom Shop.Old.Child import value\n',
+        } });
+        let vanishingPlan;
+        let relativeVanishingPlan;
+        try {
+            // Note: Old/__init__.py is NOT in sourceUris (implicit folder).
+            vanishingPlan = (await implicitParent.query('anvil/moveResource', {
+                uri: 'file:///app/client_code/Old/Child.py',
+                destination: 'Dest.Child',
+                sourceUris: [
+                    'file:///app/client_code/Old/Child.py',
+                    'file:///app/client_code/Dest/__init__.py',
+                    'file:///app/server_code/api.py',
+                ],
+            })).result;
+            await implicitParent.updateFiles({
+                '/app/server_code/api.py': '',
+                '/app/client_code/Old/Child.py': 'from . import __name__ as package_name\nvalue = 1\n',
+            });
+            relativeVanishingPlan = (await implicitParent.query('anvil/moveResource', {
+                uri: 'file:///app/client_code/Old/Child.py',
+                destination: 'Dest.Child',
+                sourceUris: [
+                    'file:///app/client_code/Old/Child.py',
+                    'file:///app/client_code/Dest/__init__.py',
+                    'file:///app/server_code/api.py',
+                ],
+            })).result;
+        } finally { implicitParent.dispose(); }
+        return { spacedPlan, vanishingPlan, relativeVanishingPlan };
+    });
+    assert.match(result.spacedPlan.pythonUpdateBlocked?.message ?? '', /Cannot verify/);
+    assert.deepEqual(result.spacedPlan.edit.documentChanges, []);
+    assert.match(result.vanishingPlan.pythonUpdateBlocked?.message ?? '', /implicit folder/);
+    assert.deepEqual(result.vanishingPlan.edit.documentChanges, []);
+    assert.match(result.relativeVanishingPlan.pythonUpdateBlocked?.message ?? '', /implicit folder/);
+    assert.deepEqual(result.relativeVanishingPlan.edit.documentChanges, []);
+}));
+
