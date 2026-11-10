@@ -3,7 +3,7 @@ import { stubPacks } from './dist/stub-packs.mjs';
 import { projectContext, contextPosition, contextCompletion, originalCompletion } from './contexts.mjs';
 import { visitForm, components, formPropertyTarget, handlerAnnotations } from './forms.mjs';
 import { projectAnnotations } from './source-projection.mjs';
-import { renameResource, renameComponent, componentAt, extendAnvilRename, rpcTarget, rpcTargets, rpcReferences, renameRpc, callableRegistrations } from './renames.mjs';
+import { renameResource, moveResource, renameComponent, componentAt, extendAnvilRename, rpcTarget, rpcTargets, rpcReferences, renameRpc, callableRegistrations } from './renames.mjs';
 import initialize, * as ty from './dist/wasm/ty_wasm.js';
 import initializeCompatibility, { Preparation, symbols, itemFacts, callFacts, literalOptions, renameNames, sourceImports, sourceUpdate, itemAssignments, dictionaryProbes, returnTypeDeclaration, rpcServerStub, rpcSignature, ClientRuntime, clientSyntaxDiagnostics, anvilDiagnostics, serverPackages, tyConfiguration, validRenameName as isPythonIdentifier } from './dist/compat/anvil_ty_compat.js';
 
@@ -2338,6 +2338,7 @@ function request(method, params) {
     if (method === 'anvil/getAppMetadata') return params.uris.map(uri => ({ uri, ...itemMetadata(uri) }));
     if (method === 'anvil/getBackgroundTasks') return registrations().tasks;
     if (method === 'anvil/renameResource') return renameResource(params, renameContext());
+    if (method === 'anvil/moveResource') return moveResource(params, renameContext());
     if (method === 'anvil/renameComponent') return renameComponent(params, renameContext());
     if (method === 'workspace/symbol') {
         const current = new Map([...files, ...overlays]);
