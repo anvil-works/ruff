@@ -148,14 +148,18 @@ test('moving a Form package preserves incoming and outgoing imports and Form ref
     assert.equal(applyEdits('from .Checkout import Checkout\n', root.edits), 'from .Features.Checkout import Checkout\n');
 }));
 
-test('moving a Form updates literal PDF and route Form names', () => withBrowser(async page => {
+test('moving a Form updates literal PDF, route and FormResponse names while preserving quote style', () => withBrowser(async page => {
     const source = [
         'from anvil.pdf import PDFRenderer, render_form as pdf',
-        'from anvil.server import AppResponder',
+        'from anvil.server import AppResponder, FormResponse',
         'pdf("Home", "Home", form_name="Home")',
-        'PDFRenderer().render_form("Home")',
+        "PDFRenderer().render_form('Home')",
         'AppResponder().load_form("Home", "Home")',
-        'AppResponder().load_form(form="Home", form_name="Home")',
+        "AppResponder().load_form(form='Home', form_name='Home')",
+        'FormResponse("Home")',
+        "FormResponse(form_name='Home')",
+        'AppResponder.load_form(AppResponder(), "Home")',
+        "PDFRenderer.render_form(PDFRenderer(), 'Home')",
         'name = "Home"',
         'AppResponder().load_form(name, title="Home")',
         'pdf(form_name="Home")',
@@ -183,11 +187,15 @@ test('moving a Form updates literal PDF and route Form names', () => withBrowser
     const caller = updated.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/report.py'));
     assert.equal(applyEdits(source, caller?.edits ?? []), [
         'from anvil.pdf import PDFRenderer, render_form as pdf',
-        'from anvil.server import AppResponder',
+        'from anvil.server import AppResponder, FormResponse',
         'pdf("Features.Home", "Home", form_name="Home")',
-        'PDFRenderer().render_form("Features.Home")',
+        "PDFRenderer().render_form('Features.Home')",
         'AppResponder().load_form("Features.Home", "Home")',
-        'AppResponder().load_form(form="Home", form_name="Features.Home")',
+        "AppResponder().load_form(form='Home', form_name='Features.Home')",
+        'FormResponse("Features.Home")',
+        "FormResponse(form_name='Features.Home')",
+        'AppResponder.load_form(AppResponder(), "Features.Home")',
+        "PDFRenderer.render_form(PDFRenderer(), 'Features.Home')",
         'name = "Home"',
         'AppResponder().load_form(name, title="Home")',
         'pdf(form_name="Home")',
@@ -512,6 +520,111 @@ test('promoting an anonymous component updates decorators in subclasses', () => 
     assert(result.documentChanges.some(change => change.textDocument.uri.endsWith('/child.py') && change.edits.some(edit => edit.newText === '"submit"')));
 }));
 
+test('F2 on a Form primary class routes to a full Form resource rename while preserving local aliases and rejecting dependency Forms', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const homeUri = 'file:///app/client_code/Home/__init__.py';
+        const mainUri = 'file:///app/client_code/main.py';
+        const serverUri = 'file:///app/server_code/routes.py';
+        const home = 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate):\n    pass\n';
+        const main = [
+            'from .Home import Home',
+            'from .Home import Home as Screen',
+            'from Widgets.Picker import Picker',
+            'from anvil import open_form',
+            'a = Home()',
+            'b = Screen()',
+            'c = Picker()',
+            "open_form('Home')",
+        ].join('\n') + '\n';
+        const server = "from anvil.server import FormResponse\ndef handler():\n    return FormResponse('Home')\n";
+        const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Demo\nstartup_form: Home\ndependencies: [{dep_id: widget_library, resolution_hints: {app_id: LIB}}]\n',
+            '/app/.anvil/deps/LIB/anvil.yaml': 'package_name: Widgets\n',
+            '/app/.anvil/deps/LIB/client_code/Picker.py': 'from ._anvil_designer import PickerTemplate\nclass Picker(PickerTemplate): pass\n',
+            '/app/.anvil/deps/LIB/client_code/Picker.yaml': 'container: {type: ColumnPanel}\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Home/__init__.py': home,
+            '/app/client_code/Home/form_template.yaml': 'class_name: Home\ncontainer: {type: ColumnPanel}\n',
+            '/app/client_code/Layout/__init__.py': 'from ._anvil_designer import LayoutTemplate\nclass Layout(LayoutTemplate): pass\n',
+            '/app/client_code/Layout/form_template.yaml': 'class_name: Layout\ncontainer: {type: ColumnPanel}\nslots: {body: {template: {type: "form:Home"}}}\n',
+            '/app/client_code/main.py': main,
+            '/app/server_code/routes.py': server,
+        } });
+        try {
+            const preparedDecl = (await session.query('textDocument/prepareRename', { textDocument: { uri: homeUri }, position: { line: 1, character: 7 } })).result;
+            const preparedUsage = (await session.query('textDocument/prepareRename', { textDocument: { uri: mainUri }, position: { line: 4, character: 5 } })).result;
+            const preparedAlias = (await session.query('textDocument/prepareRename', { textDocument: { uri: mainUri }, position: { line: 5, character: 5 } })).result;
+            const preparedDep = (await session.query('textDocument/prepareRename', { textDocument: { uri: mainUri }, position: { line: 6, character: 5 } })).result;
+            const fromDecl = (await session.query('textDocument/rename', { textDocument: { uri: homeUri }, position: { line: 1, character: 7 }, newName: 'Welcome' })).result;
+            const fromUsage = (await session.query('textDocument/rename', { textDocument: { uri: mainUri }, position: { line: 4, character: 5 }, newName: 'Welcome' })).result;
+            const fromAlias = (await session.query('textDocument/rename', { textDocument: { uri: mainUri }, position: { line: 5, character: 5 }, newName: 'View' })).result;
+            return { home, main, server, preparedDecl, preparedUsage, preparedAlias, preparedDep, fromDecl, fromUsage, fromAlias };
+        } finally { session.dispose(); }
+    });
+    assert(result.preparedDecl?.range);
+    assert(result.preparedUsage?.range);
+    assert(result.preparedAlias?.range);
+    assert.equal(result.preparedDep, null);
+    for (const edit of [result.fromDecl, result.fromUsage]) {
+        const edits = suffix => edit.documentChanges.find(change => change.textDocument.uri.endsWith(suffix))?.edits ?? [];
+        assert.deepEqual(edit.resourceRenames, [{ uri: 'file:///app/client_code/Home/__init__.py', oldName: 'Home', newName: 'Welcome' }]);
+        assert.equal(applyEdits(result.home, edits('/Home/__init__.py')), 'from ._anvil_designer import WelcomeTemplate\nclass Welcome(WelcomeTemplate):\n    pass\n');
+        assert.equal(applyEdits(result.main, edits('/main.py')), [
+            'from .Welcome import Welcome',
+            'from .Welcome import Welcome as Screen',
+            'from Widgets.Picker import Picker',
+            'from anvil import open_form',
+            'a = Welcome()',
+            'b = Screen()',
+            'c = Picker()',
+            "open_form('Welcome')",
+        ].join('\n') + '\n');
+        assert.equal(applyEdits(result.server, edits('/routes.py')), "from anvil.server import FormResponse\ndef handler():\n    return FormResponse('Welcome')\n");
+        assert(edit.formEdits.some(field => field.formUri.endsWith('/Layout/__init__.py') && field.path.join('.') === 'slots.body.template.type' && field.after === 'form:Welcome'));
+        assert(!edit.formEdits.some(field => field.path.join('.') === 'class_name'));
+        assert(edit.configEdits.some(field => field.path.join('.') === 'startup_form' && field.after === 'Welcome'));
+    }
+    assert.equal(result.fromAlias.resourceRenames, undefined);
+    assert.equal(result.fromAlias.documentChanges.length, 1);
+    assert.equal(applyEdits(result.main, result.fromAlias.documentChanges[0].edits), [
+        'from .Home import Home',
+        'from .Home import Home as View',
+        'from Widgets.Picker import Picker',
+        'from anvil import open_form',
+        'a = Home()',
+        'b = View()',
+        'c = Picker()',
+        "open_form('Home')",
+    ].join('\n') + '\n');
+}));
+
+test('Form resource rename succeeds without renaming an unrelated class that shares the template name', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const uri = 'file:///app/client_code/Child/__init__.py';
+        const child = 'from ..Base import Base\nfrom ..Helper import ChildTemplate\nclass Child(Base):\n    helper = ChildTemplate\n';
+        const helper = 'class ChildTemplate: pass\n';
+        const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Demo\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Base/__init__.py': 'from ._anvil_designer import BaseTemplate\nclass Base(BaseTemplate): pass\n',
+            '/app/client_code/Base/form_template.yaml': 'class_name: Base\ncontainer: {type: ColumnPanel}\n',
+            '/app/client_code/Helper.py': helper,
+            '/app/client_code/Child/__init__.py': child,
+            '/app/client_code/Child/form_template.yaml': 'class_name: Child\ncontainer: {type: ColumnPanel}\n',
+        } });
+        try {
+            const edit = (await session.query('anvil/renameResource', { uri, newName: 'Detail', sourceUris: [uri, 'file:///app/client_code/Base/__init__.py', 'file:///app/client_code/Helper.py'] })).result;
+            return { child, edit };
+        } finally { session.dispose(); }
+    });
+    const edits = result.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/Child/__init__.py'))?.edits ?? [];
+    assert.equal(applyEdits(result.child, edits), 'from ..Base import Base\nfrom ..Helper import ChildTemplate\nclass Detail(Base):\n    helper = ChildTemplate\n');
+    assert(!result.edit.documentChanges.some(change => change.textDocument.uri.endsWith('/Helper.py')));
+    assert.deepEqual(result.edit.resourceRenames, [{ uri: 'file:///app/client_code/Child/__init__.py', oldName: 'Child', newName: 'Detail' }]);
+}));
+
 test('moving blocks on unverifiable spaced dotted imports and vanishing implicit parent folders', () => withBrowser(async page => {
     const result = await page.evaluate(async () => {
         const { BrowserAnalysisSession } = await import('/session.mjs');
@@ -584,3 +697,74 @@ test('moving blocks on unverifiable spaced dotted imports and vanishing implicit
     assert.deepEqual(result.relativeVanishingPlan.edit.documentChanges, []);
 }));
 
+test('Form template rename anchors to exact generated declaration across sibling aliases, facades and encoded roots', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        // 1. Sibling file-Form alias + occupied WelcomeTemplate class must not be touched or rejected.
+        const siblingSession = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Demo\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Other.py': 'from ._anvil_designer import OtherTemplate\nclass Other(OtherTemplate): pass\n',
+            '/app/client_code/Other.yaml': 'container: {type: ColumnPanel}\n',
+            '/app/client_code/Home.py': 'from ._anvil_designer import OtherTemplate as HomeTemplate\nclass WelcomeTemplate: pass\nclass Home(HomeTemplate): pass\n',
+            '/app/client_code/Home.yaml': 'container: {type: ColumnPanel}\n',
+        } });
+        let siblingEdit;
+        try {
+            siblingEdit = (await siblingSession.query('anvil/renameResource', {
+                uri: 'file:///app/client_code/Home.py',
+                newName: 'Welcome',
+                sourceUris: ['file:///app/client_code/Home.py', 'file:///app/client_code/Other.py'],
+            })).result;
+        } finally { siblingSession.dispose(); }
+
+        // 2. Facade importing HomeTemplate under another alias updates its imported template name.
+        const facadeSession = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Demo\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/facade.py': 'from .Home._anvil_designer import HomeTemplate as Base\n',
+            '/app/client_code/Home/__init__.py': 'from ..facade import Base\nclass Home(Base): pass\n',
+            '/app/client_code/Home/form_template.yaml': 'class_name: Home\ncontainer: {type: ColumnPanel}\n',
+        } });
+        let facadeEdit;
+        try {
+            facadeEdit = (await facadeSession.query('anvil/renameResource', {
+                uri: 'file:///app/client_code/Home/__init__.py',
+                newName: 'Welcome',
+                sourceUris: ['file:///app/client_code/Home/__init__.py', 'file:///app/client_code/facade.py'],
+            })).result;
+        } finally { facadeSession.dispose(); }
+
+        // 3. Encoded root URI containing `#` still resolves and renames HomeTemplate.
+        const encodedSession = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app%23demo', files: {
+            '/app#demo/anvil.yaml': 'package_name: Demo\n',
+            '/app#demo/client_code/__init__.py': '',
+            '/app#demo/client_code/Home.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
+            '/app#demo/client_code/Home.yaml': 'container: {type: ColumnPanel}\n',
+        } });
+        let encodedEdit;
+        try {
+            encodedEdit = (await encodedSession.query('anvil/renameResource', {
+                uri: 'file:///app%23demo/client_code/Home.py',
+                newName: 'Welcome',
+                sourceUris: ['file:///app%23demo/client_code/Home.py'],
+            })).result;
+        } finally { encodedSession.dispose(); }
+        return { siblingEdit, facadeEdit, encodedEdit };
+    });
+    const siblingEdits = result.siblingEdit.documentChanges.find(change => change.textDocument.uri.endsWith('/Home.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from ._anvil_designer import OtherTemplate as HomeTemplate\nclass WelcomeTemplate: pass\nclass Home(HomeTemplate): pass\n', siblingEdits),
+        'from ._anvil_designer import OtherTemplate as HomeTemplate\nclass WelcomeTemplate: pass\nclass Welcome(HomeTemplate): pass\n',
+    );
+    const facadeEdits = result.facadeEdit.documentChanges.find(change => change.textDocument.uri.endsWith('/facade.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from .Home._anvil_designer import HomeTemplate as Base\n', facadeEdits),
+        'from .Welcome._anvil_designer import WelcomeTemplate as Base\n',
+    );
+    const encodedEdits = result.encodedEdit.documentChanges.find(change => change.textDocument.uri.endsWith('/Home.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n', encodedEdits),
+        'from ._anvil_designer import WelcomeTemplate\nclass Welcome(WelcomeTemplate): pass\n',
+    );
+}));
