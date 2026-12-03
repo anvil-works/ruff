@@ -1,10 +1,13 @@
 import { visitForm, components } from './forms.mjs';
 import { renameNames, validRenameName, symbols, itemFacts, apiCalls, callFacts, moveImports } from './dist/compat/anvil_ty_compat.js';
 
+const CLASS_SYMBOL_KIND = 5;
 const rangeKey = range => `${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}`;
 // Ty represents a module definition as the start of its source file.
 const isModuleDefinition = ({ range }) => range.start.line === 0 && range.start.character === 0 &&
     range.end.line === 0 && range.end.character === 0;
+const findTopLevelClass = (sourceSymbols, name) =>
+    sourceSymbols.find(symbol => symbol.kind === CLASS_SYMBOL_KIND && !symbol.containerName && symbol.name === name);
 
 
 // Unknown metadata may contain a reference to the renamed resource/member.
@@ -155,47 +158,68 @@ function planFormResourceEdits(edit, context, editable) {
         return resource ? [{ ...form, resource }] : [];
     });
     const configuration = context.configs[root];
-    const names = new Map(edit.resourceRenames.filter(resource => resource.uri.startsWith(new URL(`${root}/client_code/`, 'file:///').href))
+    const toUri = path => context.uriForPath ? context.uriForPath(path) : new URL(path, 'file:///').href;
+    const clientPrefix = toUri(`${root}/client_code/`);
+    const names = new Map(edit.resourceRenames.filter(resource => resource.uri.startsWith(clientPrefix))
         .map(resource => [resource.oldName, resource.newName]));
     for (const path of [['startup_form'], ['startup', 'module']]) {
         const before = path.reduce((value, key) => value?.[key], configuration);
         if (names.has(before)) (edit.configEdits ??= []).push({
-            uri: new URL(`${root}/anvil.yaml`, 'file:///').href, path, before, after: names.get(before),
+            uri: toUri(`${root}/anvil.yaml`), path, before, after: names.get(before),
         });
     }
+    const anvilPrefix = toUri(`${root}/.anvil/`);
     const originalEdit = (target, newName) => {
-        if (target.uri.startsWith(new URL(`${root}/.anvil/`, 'file:///').href)) return;
+        if (target.uri.startsWith(anvilPrefix)) return;
         if (!editable.has(target.uri)) throw new Error('Rename requires a read-only source edit');
         appendEdit(edit, target.uri, target.range, newName);
     };
+    const appPackage = configuration.package_name ?? 'main_app_package';
     for (const form of renamed) {
         const path = decodeURIComponent(new URL(form.uri).pathname);
         const source = files.get(path);
         const oldClass = form.resource.oldName.split('.').at(-1);
         const newClass = form.resource.newName.split('.').at(-1);
         if (oldClass === newClass) continue;
-        const declaration = JSON.parse(symbols(source)).find(symbol => symbol.kind === 5 && !symbol.containerName && symbol.name === oldClass);
+        const formSymbols = JSON.parse(symbols(source));
+        const sourceNames = JSON.parse(renameNames(source));
+        const declaration = findTopLevelClass(formSymbols, oldClass);
         if (!declaration) throw new Error(`Cannot find Form class: ${oldClass}`);
-        const occupied = JSON.parse(symbols(source)).some(symbol => !symbol.containerName && [newClass, newClass + 'Template'].includes(symbol.name)) ||
-            JSON.parse(renameNames(source)).some(name => (name.imported || name.alias) && [newClass, newClass + 'Template'].includes(name.name));
+        const designerPackage = form.uri.endsWith('/__init__.py')
+            ? `${appPackage}.${form.resource.oldName}`
+            : parentModule(`${appPackage}.${form.resource.oldName}`);
+        const designerUri = toUri(`${root}/.anvil/analysis/client/${designerPackage.replaceAll('.', '/')}/_anvil_designer.pyi`);
+        let templateDeclaration;
+        try {
+            const designerSource = context.source(designerUri);
+            templateDeclaration = findTopLevelClass(JSON.parse(symbols(designerSource)), oldClass + 'Template');
+        } catch { /* No generated Designer template for this Form. */ }
+        // Anchor template renames to this Form's exact generated declaration so sibling
+        // templates aliased to `<Form>Template` stay untouched while façade imports update.
+        const templateEdits = templateDeclaration
+            ? rename(designerUri, templateDeclaration.range.start, newClass + 'Template')
+            : [];
+        const renamesFormTemplate = templateEdits.some(target => target.uri === form.uri && target.newText === newClass + 'Template');
+        const reserved = renamesFormTemplate ? [newClass, newClass + 'Template'] : [newClass];
+        const occupied = formSymbols.some(symbol => !symbol.containerName && reserved.includes(symbol.name)) ||
+            sourceNames.some(name => (name.imported || name.alias) && reserved.includes(name.name));
         if (occupied) throw new Error(`Form class already exists: ${newClass}`);
         for (const target of rename(form.uri, declaration.range.start, newClass)) originalEdit(target, target.newText);
+        for (const target of templateEdits) originalEdit(target, target.newText);
         // ty preserves explicit aliases. Its browser rename currently omits the
-        // imported name of an explicit re-export, so resolve that token directly.
+        // imported name of an explicit re-export, so resolve those tokens directly.
         for (const [file, text] of files) {
             if (!file.endsWith('.py')) continue;
-            const uri = new URL(file, 'file:///').href;
-            for (const name of JSON.parse(renameNames(text)).filter(name => name.imported && name.name === oldClass))
-                if (context.definitions(uri, name.range.start).some(target => target.uri === form.uri && rangeKey(target.range) === rangeKey(declaration.range)))
+            const uri = toUri(file);
+            for (const name of JSON.parse(renameNames(text)).filter(name => name.imported)) {
+                if (name.name === oldClass &&
+                    context.definitions(uri, name.range.start).some(target => target.uri === form.uri && rangeKey(target.range) === rangeKey(declaration.range)))
                     originalEdit({ uri, range: name.range }, newClass);
+                if (templateDeclaration && name.name === oldClass + 'Template' &&
+                    context.definitions(uri, name.range.start).some(target => target.uri === designerUri && rangeKey(target.range) === rangeKey(templateDeclaration.range)))
+                    originalEdit({ uri, range: name.range }, newClass + 'Template');
+            }
         }
-        const template = JSON.parse(renameNames(source)).find(name => name.name === oldClass + 'Template');
-        if (!template) throw new Error('Cannot find the Form template class');
-        for (const target of rename(form.uri, template.range.start, newClass + 'Template')) originalEdit(target, target.newText);
-        if (typeof form.data.class_name === 'string') (edit.formEdits ??= []).push({
-            formUri: form.uri, componentName: null, path: ['class_name'], before: form.data.class_name,
-            after: form.resource.newName,
-        });
     }
     const formNames = new Map(renamed.map(form => [form.resource.oldName, form.resource.newName]));
     const rewrite = (value, local) => {
@@ -219,7 +243,7 @@ function planFormResourceEdits(edit, context, editable) {
             if (!editable.has(form.uri)) throw new Error('Rename requires a read-only Form metadata edit');
             (edit.formEdits ??= []).push({ formUri: form.uri, componentName, path, before, after });
         };
-        const local = form.uri.startsWith(new URL(`${root}/client_code/`, 'file:///').href);
+        const local = form.uri.startsWith(clientPrefix);
         const rewriteNode = (node, path, componentName) => {
             const type = node.type;
             const after = typeof type === 'string' && type.startsWith('form:')
@@ -247,27 +271,34 @@ function planFormResourceEdits(edit, context, editable) {
 }
 
 // render_form forwards its keyword arguments to the Form constructor.
-const formNameKeywordByApi = { open_form: 'form', load_form: 'form_name', render_form: null };
+const formNameKeywordByApi = { open_form: 'form', load_form: 'form_name', render_form: null, FormResponse: 'form_name' };
 const formNameKeywords = new Set(Object.values(formNameKeywordByApi).filter(Boolean));
+
+function formatStringLiteral(value, quote) {
+    if (quote === "'") return `'${JSON.stringify(value).slice(1, -1).replaceAll('\\"', '"').replaceAll("'", "\\'")}'`;
+    return JSON.stringify(value);
+}
 
 function planFormCallEdits(edit, context, editable, rewrite, { moving = false } = {}) {
     const { root, files, api } = context;
     for (const [path, source] of files) {
         if (!path.endsWith('.py')) continue;
         const uri = new URL(path, 'file:///').href;
-        for (const { position, values } of JSON.parse(callFacts(source)).arguments) {
-            const positional = values.find(value => value.index === 0);
-            const possibleFormArguments = positional ? [positional] :
-                values.filter(value => formNameKeywords.has(value.keyword));
+        for (const { position, range, values } of JSON.parse(callFacts(source)).arguments) {
+            const possibleFormArguments = values.filter(value =>
+                value.index === 0 || value.index === 1 || formNameKeywords.has(value.keyword));
             // Skip Ty lookup for calls whose arguments cannot name a moved or renamed Form.
             if (!possibleFormArguments.some(value => rewrite(value.literal?.value, true))) continue;
             const name = api(uri, position);
             if (!Object.hasOwn(formNameKeywordByApi, name)) continue;
+            // Unbound class calls like AppResponder.load_form(r, "Home") take `self` at index 0.
+            // Query at `range.end` (before the outer `)`) so an inner call like `AppResponder()` is not selected.
+            const firstParam = (name === 'load_form' || name === 'render_form') ? context.firstParameter?.(uri, range.end) : undefined;
+            const formIndex = firstParam && /^self\b/.test(firstParam) ? 1 : 0;
+            const positional = values.find(value => value.index === formIndex);
             const keyword = formNameKeywordByApi[name];
             const argument = positional ?? (keyword ? values.find(value => value.keyword === keyword) : undefined);
             const literal = argument?.literal;
-            // Keep the existing rename scope for bare open_form names. Moves
-            // also account for dependencies that call open_form in the running app.
             const allowAppLocalName = name !== 'open_form' || moving || path.startsWith(`${root}/client_code/`);
             const after = rewrite(literal?.value, allowAppLocalName);
             if (!after) continue;
@@ -275,7 +306,7 @@ function planFormCallEdits(edit, context, editable, rewrite, { moving = false } 
                 if (moving) throw new MovePythonBlocked(root, path, literal.literalRange.start, `This ${name} reference is in a read-only file.`);
                 throw new Error('Rename requires a read-only source edit');
             }
-            appendEdit(edit, uri, literal.literalRange, JSON.stringify(after));
+            appendEdit(edit, uri, literal.literalRange, formatStringLiteral(after, literal.quote));
         }
     }
 }
@@ -284,7 +315,7 @@ function planFormCallEdits(edit, context, editable, rewrite, { moving = false } 
  * and text together; analysis files and the ty workspace are never renamed here. */
 export function renameResource({ uri, newName, sourceUris }, context) {
     requireFormMetadata(context);
-    const { root, files, definitions, references } = context;
+    const { root, files, definitions } = context;
     if (!validRenameName(newName)) throw new Error('Resource name must be a valid Python identifier');
     const path = decodeURIComponent(new URL(uri).pathname);
     const codeRoot = ['client_code', 'server_code'].map(name => `${root}/${name}`)
@@ -580,6 +611,32 @@ function planMoveImports(edit, context, { editable, before, destination, isPacka
     }
 }
 
+
+export function formClassAt(uri, position, context) {
+    const targets = context.definitions(uri, position);
+    if (!targets.length) return;
+    const matches = [];
+    for (const form of context.forms) {
+        if (!targets.some(definition => definition.uri === form.uri)) continue;
+        const source = context.files.get(decodeURIComponent(new URL(form.uri).pathname));
+        if (!source) continue;
+        const className = form.name.split('.').at(-1);
+        const declaration = findTopLevelClass(JSON.parse(symbols(source)), className);
+        if (!declaration) continue;
+        const target = { uri: form.uri, range: declaration.range };
+        if (targets.some(definition => sameLocation(definition, target)))
+            matches.push({ formUri: form.uri, className, target });
+    }
+    if (!matches.length) return;
+    if (matches.length > 1 || targets.some(target => !sameLocation(target, matches[0].target)))
+        throw new Error('Cannot safely rename an ambiguous Form class');
+    // Only route when renaming here actually renames the Form class itself;
+    // explicit local import aliases remain ordinary Python renames.
+    const primary = matches[0];
+    const edits = context.rename(uri, position, primary.className);
+    if (!edits.some(edit => sameLocation(edit, primary.target))) return;
+    return primary;
+}
 
 export function componentAt(uri, position, context) {
     const targets = context.definitions(uri, position);

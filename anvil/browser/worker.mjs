@@ -3,7 +3,7 @@ import { stubPacks } from './dist/stub-packs.mjs';
 import { projectContext, contextPosition, contextCompletion, originalCompletion } from './contexts.mjs';
 import { visitForm, components, formPropertyTarget, handlerAnnotations } from './forms.mjs';
 import { projectAnnotations } from './source-projection.mjs';
-import { renameResource, moveResource, renameComponent, componentAt, extendAnvilRename, rpcTarget, rpcTargets, rpcReferences, renameRpc, callableRegistrations } from './renames.mjs';
+import { renameResource, moveResource, renameComponent, componentAt, formClassAt, extendAnvilRename, rpcTarget, rpcTargets, rpcReferences, renameRpc, callableRegistrations } from './renames.mjs';
 import initialize, * as ty from './dist/wasm/ty_wasm.js';
 import initializeCompatibility, { Preparation, symbols, itemFacts, callFacts, literalOptions, renameNames, sourceImports, sourceUpdate, itemAssignments, dictionaryProbes, returnTypeDeclaration, rpcServerStub, rpcSignature, ClientRuntime, clientSyntaxDiagnostics, anvilDiagnostics, serverPackages, tyConfiguration, validRenameName as isPythonIdentifier } from './dist/compat/anvil_ty_compat.js';
 
@@ -1860,7 +1860,7 @@ function renameContext() {
     return {
         root, dependencyRoots, files: selectedFiles, forms: formCatalogue, configs: appConfigs,
         invalidForms: preparationDiagnostics.filter(item => item.code === 'invalid-form-template'),
-        source: sourceText, rpcRegistrationCandidates,
+        source: sourceText, uriForPath, rpcRegistrationCandidates,
         definitions(uri, position) {
             selectEnvironment(uri);
             const handle = fileHandle(uri);
@@ -1882,6 +1882,29 @@ function renameContext() {
             selectEnvironment(uri);
             const handle = fileHandle(uri);
             return apiFunction(handle, sourceMaps.get(handle.path())?.position(position) ?? position);
+        },
+        firstParameter(uri, position) {
+            selectEnvironment(uri);
+            const handle = fileHandle(uri);
+            const at = sourceMaps.get(handle.path())?.position(position) ?? position;
+            const help = workspace.signatureHelp(handle, new ty.Position(at.line + 1, at.character + 1));
+            if (!help) return;
+            try {
+                const signatures = help.signatures;
+                const active = help.active_signature ?? 0;
+                let label;
+                for (let i = 0; i < signatures.length; i++) {
+                    try {
+                        if (i !== active) continue;
+                        const parameters = signatures[i].parameters;
+                        for (let j = 0; j < parameters.length; j++) {
+                            try { if (j === 0) label = parameters[j].label; }
+                            finally { parameters[j].free(); }
+                        }
+                    } finally { signatures[i].free(); }
+                }
+                return label;
+            } finally { help.free(); }
         },
     };
 }
@@ -2590,6 +2613,8 @@ function request(method, params) {
             const prepared = workspace.prepareRename(fileHandle(params.textDocument.uri), queryPosition(fileHandle(params.textDocument.uri), params.position));
             const selected = prepared && mappedRange(fileHandle(params.textDocument.uri).path(), range(prepared));
             if (!selected || (component && readOnly(component.formUri))) return null;
+            const formClass = !component ? formClassAt(params.textDocument.uri, selected.start, context) : undefined;
+            if (formClass) return readOnly(formClass.formUri) ? null : { range: selected };
             if (!component && context.definitions(params.textDocument.uri, selected.start).some(target => readOnly(target.uri))) {
                 // Ty includes generated stubs in its project. Inspect edits only for
                 // readonly targets: an explicit local import alias can still be renamed.
@@ -2598,6 +2623,14 @@ function request(method, params) {
                 if (!edits.length || edits.some(edit => readOnly(edit.uri))) return null;
             }
             return { range: selected };
+        }
+        const formClass = !component ? formClassAt(params.textDocument.uri, params.position, context) : undefined;
+        if (formClass) {
+            // Standard LSP callers omit sourceUris; fall back to editable app sources.
+            const sourceUris = params.sourceUris ?? [...context.files.keys()]
+                .filter(path => (path.startsWith(`${root}/client_code/`) || path.startsWith(`${root}/server_code/`)) && path.endsWith('.py'))
+                .map(path => uriForPath(path));
+            return renameResource({ uri: formClass.formUri, newName: params.newName, sourceUris }, context);
         }
         if (!isPythonIdentifier(params.newName)) throw new Error('Rename requires a valid Python identifier');
         const edits = acrossRuntimes(params.textDocument.uri, params.position, (handle, position) =>
