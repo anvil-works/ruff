@@ -8,6 +8,7 @@ const isModuleDefinition = ({ range }) => range.start.line === 0 && range.start.
     range.end.line === 0 && range.end.character === 0;
 const findTopLevelClass = (sourceSymbols, name) =>
     sourceSymbols.find(symbol => symbol.kind === CLASS_SYMBOL_KIND && !symbol.containerName && symbol.name === name);
+const toUri = (path, context) => context.uriForPath ? context.uriForPath(path) : new URL(path, 'file:///').href;
 
 
 // Unknown metadata may contain a reference to the renamed resource/member.
@@ -25,12 +26,46 @@ function appendEdit(edit, uri, range, newText) {
     if (!existing) document.edits.push({ range, newText });
 }
 
+function describeSourcePath(path, context) {
+    const depPrefix = `${context.root}/.anvil/deps/`;
+    if (path.startsWith(depPrefix)) {
+        const rest = path.slice(depPrefix.length);
+        const slash = rest.indexOf('/');
+        const depId = slash === -1 ? rest : rest.slice(0, slash);
+        const depRoot = `${depPrefix}${depId}`;
+        const pkg = context.configs?.[depRoot]?.package_name;
+        const inner = slash === -1 ? '' : rest.slice(slash + 1).replace(/^(?:client_code|server_code)\//, '');
+        const location = pkg ? (inner ? `${pkg}/${inner}` : pkg) : path.slice(context.root.length + 1);
+        return { location, isDependency: true };
+    }
+    return {
+        location: path.startsWith(context.root + '/') ? path.slice(context.root.length + 1) : path,
+        isDependency: false,
+    };
+}
+
+function readOnlyError(uri, context, { action = 'rename', position, kind = 'source', location: explicitLocation, detail } = {}) {
+    const path = decodeURIComponent(new URL(uri).pathname);
+    const described = describeSourcePath(path, context);
+    const location = explicitLocation ?? described.location;
+    const where = position ? `${location}:${position.line + 1}` : detail ? `${location} (${detail})` : location;
+    if (described.isDependency) {
+        return new Error(
+            kind === 'source'
+                ? `Cannot ${action} because read-only dependency ${where} references it.`
+                : `Cannot ${action} because read-only dependency ${kind} ${where} references it.`
+        );
+    }
+    return new Error(`Cannot ${action} because read-only ${kind} ${where} references it.`);
+}
+
 function editableReferences(edit, targets, newName, context) {
+    const anvilPrefix = toUri(`${context.root}/.anvil/`, context);
     for (const target of targets) {
-        if (target.uri.startsWith(new URL(`${context.root}/.anvil/`, 'file:///').href) &&
+        if (target.uri.startsWith(anvilPrefix) &&
             !context.files.has(decodeURIComponent(new URL(target.uri).pathname))) continue;
         if (!context.files.has(decodeURIComponent(new URL(target.uri).pathname)) || target.uri.endsWith('.pyi') ||
-            target.uri.includes('/.anvil/deps/')) throw new Error('Rename requires a read-only source edit');
+            target.uri.includes('/.anvil/deps/')) throw readOnlyError(target.uri, context, { position: target.range?.start });
         appendEdit(edit, target.uri, target.range, target.newText ?? newName);
     }
 }
@@ -42,7 +77,10 @@ function appendHandlerMetadata(edit, declaration, oldName, newName, forms, conte
             if ([...Object.values(node.event_bindings ?? {}), ...Object.values(node.form_event_bindings ?? {})].includes(oldName)) used = true;
         });
         if (!used || !context.member(form.uri, oldName).some(target => sameLocation(target, declaration))) continue;
-        if (form.uri.includes('/.anvil/')) throw new Error('Rename requires a read-only Form metadata edit');
+        if (form.uri.includes('/.anvil/')) {
+            const formLocation = form.config?.package_name ? `${form.config.package_name}.${form.name}` : form.name;
+            throw readOnlyError(form.uri, context, { kind: 'Form', location: formLocation, detail: oldName });
+        }
         if (context.member(form.uri, newName).length) throw new Error(`Form member already exists: ${newName}`);
         const renames = edit.eventHandlerRenames ??= [];
         if (!renames.some(rename => rename.formUri === form.uri && rename.oldName === oldName))
@@ -104,7 +142,7 @@ export function renameComponent({ formUri, componentName, newName }, context) {
         if (handler === `${componentName}_${event}`) renameHandler(formUri, handler, `${newName}_${event}`);
     for (const [path, source] of context.files) {
         if (!path.endsWith('.py')) continue;
-        const owner = { uri: new URL(path, 'file:///').href };
+        const owner = { uri: toUri(path, context) };
         const calls = JSON.parse(apiCalls(source));
         const facts = JSON.parse(itemFacts(source));
         for (const fn of facts.functions) {
@@ -143,14 +181,14 @@ export function renameComponent({ formUri, componentName, newName }, context) {
             }
         });
         if (bindings.length) {
-            if (owner.uri.includes('/.anvil/')) throw new Error('Rename requires a read-only binding edit');
+            if (owner.uri.includes('/.anvil/')) throw readOnlyError(owner.uri, context, { kind: 'binding' });
             (edit.bindingEdits ??= []).push(...bindings);
         }
     }
     return edit;
 }
 
-function planFormResourceEdits(edit, context, editable) {
+function planFormResourceEdits(edit, context, editable, { action = 'rename' } = {}) {
     const { root, files, rename } = context;
     const forms = context.forms;
     const renamed = forms.flatMap(form => {
@@ -158,20 +196,21 @@ function planFormResourceEdits(edit, context, editable) {
         return resource ? [{ ...form, resource }] : [];
     });
     const configuration = context.configs[root];
-    const toUri = path => context.uriForPath ? context.uriForPath(path) : new URL(path, 'file:///').href;
-    const clientPrefix = toUri(`${root}/client_code/`);
+    const clientPrefix = toUri(`${root}/client_code/`, context);
     const names = new Map(edit.resourceRenames.filter(resource => resource.uri.startsWith(clientPrefix))
         .map(resource => [resource.oldName, resource.newName]));
     for (const path of [['startup_form'], ['startup', 'module']]) {
         const before = path.reduce((value, key) => value?.[key], configuration);
         if (names.has(before)) (edit.configEdits ??= []).push({
-            uri: toUri(`${root}/anvil.yaml`), path, before, after: names.get(before),
+            uri: toUri(`${root}/anvil.yaml`, context), path, before, after: names.get(before),
         });
     }
-    const anvilPrefix = toUri(`${root}/.anvil/`);
+    const anvilPrefix = toUri(`${root}/.anvil/`, context);
     const originalEdit = (target, newName) => {
-        if (target.uri.startsWith(anvilPrefix)) return;
-        if (!editable.has(target.uri)) throw new Error('Rename requires a read-only source edit');
+        const targetPath = decodeURIComponent(new URL(target.uri).pathname);
+        // Skip generated stubs under .anvil/, but reject required edits to real dependency sources.
+        if (target.uri.startsWith(anvilPrefix) && !files.has(targetPath)) return;
+        if (!editable.has(target.uri)) throw readOnlyError(target.uri, context, { action, position: target.range?.start });
         appendEdit(edit, target.uri, target.range, newName);
     };
     const appPackage = configuration.package_name ?? 'main_app_package';
@@ -188,7 +227,7 @@ function planFormResourceEdits(edit, context, editable) {
         const designerPackage = form.uri.endsWith('/__init__.py')
             ? `${appPackage}.${form.resource.oldName}`
             : parentModule(`${appPackage}.${form.resource.oldName}`);
-        const designerUri = toUri(`${root}/.anvil/analysis/client/${designerPackage.replaceAll('.', '/')}/_anvil_designer.pyi`);
+        const designerUri = toUri(`${root}/.anvil/analysis/client/${designerPackage.replaceAll('.', '/')}/_anvil_designer.pyi`, context);
         let templateDeclaration;
         try {
             const designerSource = context.source(designerUri);
@@ -210,7 +249,7 @@ function planFormResourceEdits(edit, context, editable) {
         // imported name of an explicit re-export, so resolve those tokens directly.
         for (const [file, text] of files) {
             if (!file.endsWith('.py')) continue;
-            const uri = toUri(file);
+            const uri = toUri(file, context);
             for (const name of JSON.parse(renameNames(text)).filter(name => name.imported)) {
                 if (name.name === oldClass &&
                     context.definitions(uri, name.range.start).some(target => target.uri === form.uri && rangeKey(target.range) === rangeKey(declaration.range)))
@@ -238,9 +277,13 @@ function planFormResourceEdits(edit, context, editable) {
                 if (target === form.root) propertyNames.set(`${owner}/form:${id}:${form.name}`, declarations);
     }
     for (const form of forms) {
+        const formLocation = form.config?.package_name ? `${form.config.package_name}.${form.name}` : form.name;
         const field = (componentName, path, before, after) => {
             if (!after || after === before) return;
-            if (!editable.has(form.uri)) throw new Error('Rename requires a read-only Form metadata edit');
+            if (!editable.has(form.uri)) {
+                const detail = componentName ? `${componentName}.${path.join('.')}` : path.join('.');
+                throw readOnlyError(form.uri, context, { action, kind: 'Form', location: formLocation, detail });
+            }
             (edit.formEdits ??= []).push({ formUri: form.uri, componentName, path, before, after });
         };
         const local = form.uri.startsWith(clientPrefix);
@@ -270,9 +313,8 @@ function planFormResourceEdits(edit, context, editable) {
     return rewrite;
 }
 
-// render_form forwards its keyword arguments to the Form constructor.
-const formNameKeywordByApi = { open_form: 'form', load_form: 'form_name', render_form: null, FormResponse: 'form_name' };
-const formNameKeywords = new Set(Object.values(formNameKeywordByApi).filter(Boolean));
+// Form API calls take the Form name positionally and forward keyword arguments to the Form constructor.
+const formNameApis = new Set(['open_form', 'load_form', 'render_form', 'FormResponse']);
 
 function formatStringLiteral(value, quote) {
     if (quote === "'") return `'${JSON.stringify(value).slice(1, -1).replaceAll('\\"', '"').replaceAll("'", "\\'")}'`;
@@ -280,33 +322,47 @@ function formatStringLiteral(value, quote) {
 }
 
 function planFormCallEdits(edit, context, editable, rewrite, { moving = false } = {}) {
-    const { root, files, api } = context;
+    const { files, api } = context;
     for (const [path, source] of files) {
         if (!path.endsWith('.py')) continue;
-        const uri = new URL(path, 'file:///').href;
+        const uri = toUri(path, context);
+        const lines = source.split(/\r\n|\r|\n/);
+        const isStarred = value => lines[value.start.line]?.[value.start.character] === '*';
         for (const { position, range, values } of JSON.parse(callFacts(source)).arguments) {
+            const hasStarredPositional = values.some(value => value.index !== undefined && value.index <= 1 && isStarred(value));
             const possibleFormArguments = values.filter(value =>
-                value.index === 0 || value.index === 1 || formNameKeywords.has(value.keyword));
-            // Skip Ty lookup for calls whose arguments cannot name a moved or renamed Form.
+                value.index === 0 || value.index === 1 || (hasStarredPositional && value.index !== undefined));
+            // Skip Ty lookup for calls whose positional arguments cannot name a moved or renamed Form.
             if (!possibleFormArguments.some(value => rewrite(value.literal?.value, true))) continue;
             const name = api(uri, position);
-            if (!Object.hasOwn(formNameKeywordByApi, name)) continue;
+            if (!formNameApis.has(name)) continue;
             // Unbound class calls like AppResponder.load_form(r, "Home") take `self` at index 0.
             // Query at `range.end` (before the outer `)`) so an inner call like `AppResponder()` is not selected.
             const firstParam = (name === 'load_form' || name === 'render_form') ? context.firstParameter?.(uri, range.end) : undefined;
             const formIndex = firstParam && /^self\b/.test(firstParam) ? 1 : 0;
-            const positional = values.find(value => value.index === formIndex);
-            const keyword = formNameKeywordByApi[name];
-            const argument = positional ?? (keyword ? values.find(value => value.keyword === keyword) : undefined);
-            const literal = argument?.literal;
-            const allowAppLocalName = name !== 'open_form' || moving || path.startsWith(`${root}/client_code/`);
-            const after = rewrite(literal?.value, allowAppLocalName);
+            const starredIndex = values.find(value => value.index !== undefined && value.index <= formIndex && isStarred(value))?.index;
+            if (starredIndex !== undefined) {
+                if (moving) {
+                    const ambiguous = values.find(value =>
+                        value.index !== undefined && value.index > starredIndex && rewrite(value.literal?.value, true));
+                    if (ambiguous) throw new MovePythonBlocked(
+                        context, path, ambiguous.literal.literalRange.start,
+                        `Cannot determine which argument to ${name} is the Form name because of a starred argument.`
+                    );
+                }
+                continue;
+            }
+            const literal = values.find(value => value.index === formIndex)?.literal;
+            // Runtime Form calls resolve bare names against the running app, including from dependencies.
+            const after = rewrite(literal?.value, true);
             if (!after) continue;
             if (!editable.has(uri)) {
-                if (moving) throw new MovePythonBlocked(root, path, literal.literalRange.start, `This ${name} reference is in a read-only file.`);
-                throw new Error('Rename requires a read-only source edit');
+                if (moving) throw new MovePythonBlocked(context, path, literal.literalRange.start, `This ${name} reference is in a read-only file.`);
+                throw readOnlyError(uri, context, { position: literal.literalRange.start });
             }
-            appendEdit(edit, uri, literal.literalRange, formatStringLiteral(after, literal.quote));
+            // Replacing content range on a single non-raw token preserves single, double, and triple quotes.
+            if (!literal.raw) appendEdit(edit, uri, literal.range, after);
+            else appendEdit(edit, uri, literal.literalRange, formatStringLiteral(after, literal.quote));
         }
     }
 }
@@ -317,10 +373,11 @@ export function renameResource({ uri, newName, sourceUris }, context) {
     requireFormMetadata(context);
     const { root, files, definitions } = context;
     if (!validRenameName(newName)) throw new Error('Resource name must be a valid Python identifier');
+    const editable = new Set(sourceUris.filter(source => !source.includes('/.anvil/')));
     const path = decodeURIComponent(new URL(uri).pathname);
     const codeRoot = ['client_code', 'server_code'].map(name => `${root}/${name}`)
         .find(prefix => path.startsWith(prefix + '/'));
-    if (!codeRoot || !sourceUris.includes(uri) || !files.has(path) || !path.endsWith('.py'))
+    if (!codeRoot || !editable.has(uri) || !files.has(path) || !path.endsWith('.py'))
         throw new Error('Rename requires an editable original app resource');
     const isPackage = path.endsWith('/__init__.py');
     const stem = path.slice(0, isPackage ? -'/__init__.py'.length : -3);
@@ -332,7 +389,7 @@ export function renameResource({ uri, newName, sourceUris }, context) {
     const other = `${root}/${opposite}${destination.slice(codeRoot.length)}`;
     if ([...files.keys()].some(file => [destination, other].some(target => file === target + '.py' || file.startsWith(target + '/'))))
         throw new Error(`Resource already exists: ${newName}`);
-    const moving = sourceUris.filter(source => {
+    const moving = [...editable].filter(source => {
         const file = decodeURIComponent(new URL(source).pathname);
         return isPackage ? file.startsWith(stem + '/') : file === path;
     });
@@ -345,7 +402,7 @@ export function renameResource({ uri, newName, sourceUris }, context) {
     }) };
     for (const [file, text] of files) {
         if (!file.endsWith('.py')) continue;
-        const source = new URL(file, 'file:///').href;
+        const source = toUri(file, context);
         const names = JSON.parse(renameNames(text));
         const protectedAliases = new Set(names.filter(name => name.alias && name.name === oldName)
             .flatMap(name => context.rename(source, name.range.start, newName))
@@ -354,11 +411,10 @@ export function renameResource({ uri, newName, sourceUris }, context) {
             definitions(source, name.range.start).some(target => target.uri === uri && isModuleDefinition(target)))
             .map(name => ({ range: name.range, newText: newName }));
         if (edits.length) {
-            if (!sourceUris.includes(source)) throw new Error('Rename requires a read-only source edit');
+            if (!editable.has(source)) throw readOnlyError(source, context, { position: edits[0]?.range?.start });
             edit.documentChanges.push({ textDocument: { uri: source, version: null }, edits });
         }
     }
-    const editable = new Set(sourceUris);
     const rewrite = planFormResourceEdits(edit, context, editable);
     planFormCallEdits(edit, context, editable, rewrite);
     return edit;
@@ -413,7 +469,7 @@ export function moveResource({ uri, destination, sourceUris }, context) {
         return [{ uri: source, oldName, newName: destination + oldName.slice(before.length) }];
     });
     const edit = { documentChanges: [], resourceRenames };
-    const rewrite = planFormResourceEdits(edit, context, editable);
+    const rewrite = planFormResourceEdits(edit, context, editable, { action: 'move' });
     let pythonUpdateBlocked;
     try {
         planMoveImports(edit, context, { editable, before, destination, isPackage, stem, codeRoot, targetParent });
@@ -429,10 +485,10 @@ export function moveResource({ uri, destination, sourceUris }, context) {
 }
 
 class MovePythonBlocked extends Error {
-    constructor(root, file, position, message) {
+    constructor(context, file, position, message) {
         super(message);
-        this.blocker = { file: file.startsWith(root + '/') ? file.slice(root.length + 1) : file,
-            line: position.line + 1, message };
+        const { location } = describeSourcePath(file, context);
+        this.blocker = { file: location, line: position.line + 1, message };
     }
 }
 
@@ -454,7 +510,7 @@ function planMoveImports(edit, context, { editable, before, destination, isPacka
     for (let ancestor = parentModule(before); ancestor; ancestor = parentModule(ancestor)) {
         const ancestorDir = `${codeRoot}/${ancestor.replaceAll('.', '/')}`;
         const ancestorInit = `${ancestorDir}/__init__.py`;
-        const ancestorUri = new URL(ancestorInit, 'file:///').href;
+        const ancestorUri = toUri(ancestorInit, context);
         if (editable.has(ancestorUri) || destination.startsWith(ancestor + '.')) continue;
         if (!remainingPaths.some(file => file.startsWith(ancestorDir + '/')))
             vanishingImplicit.set(`${appPackage}.${ancestor}`, ancestorInit);
@@ -497,9 +553,9 @@ function planMoveImports(edit, context, { editable, before, destination, isPacka
     }
     for (const [file, source] of files) {
         if (!file.endsWith('.py')) continue;
-        const sourceUri = new URL(file, 'file:///').href;
+        const sourceUri = toUri(file, context);
         const blocked = (position, message) => {
-            throw new MovePythonBlocked(root, file, position, message);
+            throw new MovePythonBlocked(context, file, position, message);
         };
         const resource = moving.get(sourceUri);
         const newModule = resource && appPackage + '.' + resource.newName;
@@ -689,7 +745,7 @@ export function callableRegistrations(context) {
         if (!path.endsWith('.py') || !path.includes('/server_code/')) continue;
         const candidates = context.rpcRegistrationCandidates(source);
         if (!candidates.length) continue;
-        const uri = new URL(path, 'file:///').href;
+        const uri = toUri(path, context);
         const calls = JSON.parse(apiCalls(source));
         for (const fn of candidates) {
             for (const decorator of fn.decorators) {
@@ -739,7 +795,7 @@ export function rpcReferences(uri, position, context, includeDeclaration) {
     // names may navigate to all possible owners; rename still requires one.
     for (const [path, source] of context.files) {
         if (!path.endsWith('.py')) continue;
-        const uri = new URL(path, 'file:///').href;
+        const uri = toUri(path, context);
         for (const call of JSON.parse(apiCalls(source))) {
             if (!call.literalRange || !targets.some(target => target.name === call.value)) continue;
             const api = context.api(uri, call.position);
@@ -754,7 +810,7 @@ export function rpcReferences(uri, position, context, includeDeclaration) {
 function appendRpcCalls(edit, registrations, newName, context) {
     for (const [path, source] of context.files) {
         if (!path.endsWith('.py')) continue;
-        const uri = new URL(path, 'file:///').href;
+        const uri = toUri(path, context);
         for (const call of JSON.parse(apiCalls(source))) {
             if (!registrations.some(item => item.name === call.value)) continue;
             const kind = rpcKind(context.api(uri, call.position));

@@ -126,6 +126,7 @@ test('moving a Form package preserves incoming and outgoing imports and Form ref
     });
     assert.deepEqual(result.fallback.edit, { ...edit, documentChanges: [] });
     assert.match(result.collision, /Move destination is in use/);
+    assert.equal(result.readOnly.pythonUpdateBlocked.file, 'Widgets/launcher.py');
     assert.match(result.readOnly.pythonUpdateBlocked.message, /read-only file/);
     assert.equal(result.readOnly.pythonUpdateBlocked.line, 2);
     assert.deepEqual(result.readOnly.edit, result.fallback.edit);
@@ -158,6 +159,7 @@ test('moving a Form updates literal PDF, route and FormResponse names while pres
         "AppResponder().load_form(form='Home', form_name='Home')",
         'FormResponse("Home")',
         "FormResponse(form_name='Home')",
+        'FormResponse("""Home""")',
         'AppResponder.load_form(AppResponder(), "Home")',
         "PDFRenderer.render_form(PDFRenderer(), 'Home')",
         'name = "Home"',
@@ -166,34 +168,63 @@ test('moving a Form updates literal PDF, route and FormResponse names while pres
         'def load_form(form_name): pass',
         'load_form(form_name="Home")',
     ].join('\n');
-    const updated = await page.evaluate(async source => {
+    const result = await page.evaluate(async source => {
         const { BrowserAnalysisSession } = await import('/session.mjs');
         const uri = 'file:///app/client_code/Home.py';
         const caller = 'file:///app/server_code/report.py';
+        const clientCaller = 'file:///app/client_code/caller.py';
+        const serverHelper = 'file:///app/server_code/helper.py';
         const session = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
             '/app/anvil.yaml': 'package_name: Shop\n',
             '/app/client_code/Home.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
             '/app/client_code/Home.yaml': 'container: {type: ColumnPanel}\n',
             '/app/client_code/Features/__init__.py': '',
-            '/app/server_code/report.py': source,
+            '/app/client_code/caller.py': 'from anvil import open_form\nopen_form(*["Other"], form="Home")\n',
+            '/app/server_code/Features/__init__.py': '',
+            '/app/server_code/helper.py': 'VALUE = 1\n',
+            '/app/server_code/report.py': source + '\nfrom .helper import VALUE',
         } });
         try {
-            return (await session.query('anvil/moveResource', {
-                uri, destination: 'Features.Home', sourceUris: [uri, caller],
+            const updated = (await session.query('anvil/moveResource', {
+                uri, destination: 'Features.Home', sourceUris: [uri, caller, clientCaller, serverHelper],
             })).result;
+            const serverMove = (await session.query('anvil/moveResource', {
+                uri: serverHelper, destination: 'Features.helper', sourceUris: [uri, caller, clientCaller, serverHelper],
+            })).result;
+            const probeStarred = async (file, code) => {
+                await session.updateFiles({ '/app/server_code/report.py': '', '/app/client_code/caller.py': '', [file]: code });
+                const move = (await session.query('anvil/moveResource', {
+                    uri, destination: 'Features.Home', sourceUris: [uri, caller, clientCaller, serverHelper],
+                })).result;
+                const rename = (await session.query('anvil/renameResource', {
+                    uri, newName: 'Welcome', sourceUris: [uri, caller, clientCaller, serverHelper],
+                })).result;
+                return { move, rename };
+            };
+            const crStarred = await probeStarred(
+                '/app/server_code/report.py',
+                'from anvil.server import AppResponder\rAppResponder.load_form(*[AppResponder(), "Other"], "Home")\r'
+            );
+            const openFormPositionalStarred = await probeStarred(
+                '/app/client_code/caller.py',
+                'from anvil import open_form\nopen_form(*[], "Home")\n'
+            );
+            return { updated, serverMove, crStarred, openFormPositionalStarred };
         } finally { session.dispose(); }
     }, source);
+    const { updated, serverMove, crStarred, openFormPositionalStarred } = result;
     assert.equal(updated.pythonUpdateBlocked, undefined);
     const caller = updated.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/report.py'));
-    assert.equal(applyEdits(source, caller?.edits ?? []), [
+    assert.equal(applyEdits(source + '\nfrom .helper import VALUE', caller?.edits ?? []), [
         'from anvil.pdf import PDFRenderer, render_form as pdf',
         'from anvil.server import AppResponder, FormResponse',
         'pdf("Features.Home", "Home", form_name="Home")',
         "PDFRenderer().render_form('Features.Home')",
         'AppResponder().load_form("Features.Home", "Home")',
-        "AppResponder().load_form(form='Home', form_name='Features.Home')",
+        "AppResponder().load_form(form='Home', form_name='Home')",
         'FormResponse("Features.Home")',
-        "FormResponse(form_name='Features.Home')",
+        "FormResponse(form_name='Home')",
+        'FormResponse("""Features.Home""")',
         'AppResponder.load_form(AppResponder(), "Features.Home")',
         "PDFRenderer.render_form(PDFRenderer(), 'Features.Home')",
         'name = "Home"',
@@ -201,7 +232,24 @@ test('moving a Form updates literal PDF, route and FormResponse names while pres
         'pdf(form_name="Home")',
         'def load_form(form_name): pass',
         'load_form(form_name="Home")',
+        'from .helper import VALUE',
     ].join('\n'));
+    // Keyword arguments forwarded to Form constructors (like form="Home") are untouched.
+    assert.equal(updated.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/caller.py')), undefined);
+    assert.equal(serverMove.pythonUpdateBlocked, undefined);
+    assert.deepEqual(serverMove.edit.resourceRenames, [{
+        uri: 'file:///app/server_code/helper.py', oldName: 'helper', newName: 'Features.helper',
+    }]);
+    const serverCaller = serverMove.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/report.py'));
+    assert.match(applyEdits(source + '\nfrom .helper import VALUE', serverCaller?.edits ?? ''), /from \.Features\.helper import VALUE/);
+    for (const [probe, file] of [
+        [crStarred, '/report.py'],
+        [openFormPositionalStarred, '/caller.py'],
+    ]) {
+        assert.match(probe.move.pythonUpdateBlocked?.message ?? '', /starred argument/);
+        assert.deepEqual(probe.move.edit.documentChanges, []);
+        assert.equal(probe.rename.documentChanges.find(change => change.textDocument.uri.endsWith(file)), undefined);
+    }
 }));
 
 test('rename preparation rejects readonly API members while preserving local aliases and Designer components', () => withBrowser(async page => {
@@ -309,7 +357,7 @@ test('Form resource rename includes Python classes, templates, startup and custo
         const { BrowserAnalysisSession } = await import('/session.mjs');
         const uri = 'file:///app/client_code/Home/__init__.py';
         const home = 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate):\n    pass\n';
-        const main = 'from .Home import Home as Home\nfrom anvil import open_form as show\nvalue = Home()\nshow(form="Ho" "me")\n';
+        const main = 'from .Home import Home as Home\nfrom anvil import open_form as show\nvalue = Home()\nshow("Ho" "me")\n';
         const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
             '/app/anvil.yaml': 'package_name: Demo\nstartup_form: Home\nstartup: {module: Home}\ndependencies: [{dep_id: widget_library, resolution_hints: {app_id: LIB}}]\n',
             '/app/.anvil/deps/LIB/anvil.yaml': 'package_name: Widgets\n',
@@ -329,7 +377,7 @@ test('Form resource rename includes Python classes, templates, startup and custo
     });
     const change = name => result.edit.documentChanges.find(change => change.textDocument.uri === `file:///app/client_code/${name}`)?.edits ?? [];
     assert.equal(applyEdits(result.home, change('Home/__init__.py')), 'from ._anvil_designer import WelcomeTemplate\nclass Welcome(WelcomeTemplate):\n    pass\n');
-    assert.equal(applyEdits(result.main, change('main.py')), 'from .Welcome import Welcome as Home\nfrom anvil import open_form as show\nvalue = Home()\nshow(form="Welcome")\n');
+    assert.equal(applyEdits(result.main, change('main.py')), 'from .Welcome import Welcome as Home\nfrom anvil import open_form as show\nvalue = Home()\nshow("Welcome")\n');
     assert(result.edit.formEdits.some(edit => edit.componentName === 'picker' && edit.path.join('.') === 'properties.target' && edit.after === 'Welcome'));
     assert(result.edit.formEdits.some(edit => edit.componentName === 'rows' && edit.path.join('.') === 'properties.item_template' && edit.after === 'Welcome'));
     assert(result.edit.configEdits.some(edit => edit.path.join('.') === 'startup_form' && edit.before === 'Home' && edit.after === 'Welcome'));
@@ -625,6 +673,56 @@ test('Form resource rename succeeds without renaming an unrelated class that sha
     assert.deepEqual(result.edit.resourceRenames, [{ uri: 'file:///app/client_code/Child/__init__.py', oldName: 'Child', newName: 'Detail' }]);
 }));
 
+test('resource rename refuses read-only dependency references including facade class uses and bare open_form', () => withBrowser(async page => {
+    const errors = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const homeUri = 'file:///app/client_code/Home/__init__.py';
+        const facadeUri = 'file:///app/client_code/facade.py';
+        const depFile = '/app/.anvil/deps/LIB/client_code/launcher.py';
+        const baseFiles = {
+            '/app/anvil.yaml': 'package_name: Demo\ndependencies: [{dep_id: widget_library, resolution_hints: {app_id: LIB}}]\n',
+            '/app/.anvil/dependencies.json': JSON.stringify({ roots: ['/app/.anvil/deps/LIB'], ids: { widget_library: '/app/.anvil/deps/LIB' } }),
+            '/app/.anvil/deps/LIB/anvil.yaml': 'package_name: Widgets\n',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/facade.py': 'import Demo.Home as screen\n',
+            '/app/client_code/Home/__init__.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
+            '/app/client_code/Home/form_template.yaml': 'class_name: Home\ncontainer: {type: ColumnPanel}\n',
+        };
+        const run = async (depSource, sourceUris) => {
+            const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: { ...baseFiles, [depFile]: depSource } });
+            try {
+                await session.query('anvil/renameResource', { uri: homeUri, newName: 'Welcome', sourceUris });
+                return null;
+            } catch (err) {
+                return String(err);
+            } finally { session.dispose(); }
+        };
+        const runMove = async (extraFiles, sourceUris) => {
+            const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: { ...baseFiles, ...extraFiles } });
+            try {
+                await session.query('anvil/moveResource', { uri: homeUri, destination: 'Features.Home', sourceUris });
+                return null;
+            } catch (err) {
+                return String(err);
+            } finally { session.dispose(); }
+        };
+        return {
+            directImport: await run('from Demo.Home import Home\nview = Home()\n', [homeUri, facadeUri, 'file://' + depFile]),
+            facadeUse: await run('from Demo.facade import screen\nview = screen.Home()\n', [homeUri, facadeUri]),
+            bareOpenForm: await run('from anvil import open_form\nopen_form("Home")\n', [homeUri, facadeUri]),
+            depFormMetadataMove: await runMove({
+                '/app/.anvil/deps/LIB/client_code/Launcher.py': 'from ._anvil_designer import LauncherTemplate\nclass Launcher(LauncherTemplate): pass\n',
+                '/app/.anvil/deps/LIB/client_code/Launcher.yaml': 'container: {type: ColumnPanel}\ncomponents: [{name: rows, type: RepeatingPanel, properties: {item_template: Demo.Home}}]\n',
+                '/app/client_code/Features/__init__.py': '',
+            }, [homeUri, facadeUri]),
+        };
+    });
+    assert.match(errors.directImport ?? '', /read-only dependency Widgets\/launcher\.py:1/);
+    assert.match(errors.facadeUse ?? '', /read-only dependency Widgets\/launcher\.py:2/);
+    assert.match(errors.bareOpenForm ?? '', /read-only dependency Widgets\/launcher\.py:2/);
+    assert.match(errors.depFormMetadataMove ?? '', /Cannot move because read-only dependency Form Widgets\.Launcher \(rows\.properties\.item_template\) references it\./);
+}));
+
 test('moving blocks on unverifiable spaced dotted imports and vanishing implicit parent folders', () => withBrowser(async page => {
     const result = await page.evaluate(async () => {
         const { BrowserAnalysisSession } = await import('/session.mjs');
@@ -735,22 +833,31 @@ test('Form template rename anchors to exact generated declaration across sibling
             })).result;
         } finally { facadeSession.dispose(); }
 
-        // 3. Encoded root URI containing `#` still resolves and renames HomeTemplate.
+        // 3. Encoded root URI containing `#` resolves rename, open_form calls, and moves.
         const encodedSession = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app%23demo', files: {
             '/app#demo/anvil.yaml': 'package_name: Demo\n',
             '/app#demo/client_code/__init__.py': '',
+            '/app#demo/client_code/Dest/__init__.py': '',
             '/app#demo/client_code/Home.py': 'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
             '/app#demo/client_code/Home.yaml': 'container: {type: ColumnPanel}\n',
+            '/app#demo/client_code/Main.py': 'from anvil import open_form\nopen_form("Home")\n',
         } });
         let encodedEdit;
+        let encodedMove;
         try {
+            const encodedUris = ['file:///app%23demo/client_code/Home.py', 'file:///app%23demo/client_code/Main.py'];
             encodedEdit = (await encodedSession.query('anvil/renameResource', {
                 uri: 'file:///app%23demo/client_code/Home.py',
                 newName: 'Welcome',
-                sourceUris: ['file:///app%23demo/client_code/Home.py'],
+                sourceUris: encodedUris,
+            })).result;
+            encodedMove = (await encodedSession.query('anvil/moveResource', {
+                uri: 'file:///app%23demo/client_code/Home.py',
+                destination: 'Dest.Home',
+                sourceUris: encodedUris,
             })).result;
         } finally { encodedSession.dispose(); }
-        return { siblingEdit, facadeEdit, encodedEdit };
+        return { siblingEdit, facadeEdit, encodedEdit, encodedMove };
     });
     const siblingEdits = result.siblingEdit.documentChanges.find(change => change.textDocument.uri.endsWith('/Home.py'))?.edits ?? [];
     assert.equal(
@@ -766,5 +873,21 @@ test('Form template rename anchors to exact generated declaration across sibling
     assert.equal(
         applyEdits('from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n', encodedEdits),
         'from ._anvil_designer import WelcomeTemplate\nclass Welcome(WelcomeTemplate): pass\n',
+    );
+    const encodedCallEdits = result.encodedEdit.documentChanges.find(change => change.textDocument.uri.endsWith('/Main.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from anvil import open_form\nopen_form("Home")\n', encodedCallEdits),
+        'from anvil import open_form\nopen_form("Welcome")\n',
+    );
+    assert.equal(result.encodedMove.pythonUpdateBlocked, undefined);
+    const encodedMoveEdits = result.encodedMove.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/Home.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n', encodedMoveEdits),
+        'from ._anvil_designer import HomeTemplate\nclass Home(HomeTemplate): pass\n',
+    );
+    const encodedMoveMainEdits = result.encodedMove.edit.documentChanges.find(change => change.textDocument.uri.endsWith('/Main.py'))?.edits ?? [];
+    assert.equal(
+        applyEdits('from anvil import open_form\nopen_form("Home")\n', encodedMoveMainEdits),
+        'from anvil import open_form\nopen_form("Dest.Home")\n',
     );
 }));

@@ -1893,6 +1893,7 @@ function renameContext() {
                 const signatures = help.signatures;
                 const active = help.active_signature ?? 0;
                 let label;
+                // Walk every signature and parameter so all returned WASM wrappers are freed.
                 for (let i = 0; i < signatures.length; i++) {
                     try {
                         if (i !== active) continue;
@@ -2626,7 +2627,8 @@ function request(method, params) {
         }
         const formClass = !component ? formClassAt(params.textDocument.uri, params.position, context) : undefined;
         if (formClass) {
-            // Standard LSP callers omit sourceUris; fall back to editable app sources.
+            // Standard LSP callers omit sourceUris; fall back to app .py files (without
+            // sourceUris, empty synthetic implicit __init__.py files are indistinguishable from stored ones).
             const sourceUris = params.sourceUris ?? [...context.files.keys()]
                 .filter(path => (path.startsWith(`${root}/client_code/`) || path.startsWith(`${root}/server_code/`)) && path.endsWith('.py'))
                 .map(path => uriForPath(path));
