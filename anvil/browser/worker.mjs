@@ -1412,10 +1412,7 @@ function formHandleCompletions(uri, handle, position, arguments_) {
     const source = workspace.sourceText(handle);
     const invocation = callAtPosition(source, arguments_, position);
     if (!invocation || apiFunction(handle, invocation.position) !== 'handle') return;
-    const slot = literalArgumentSlot(source, invocation, position, [
-        { index: 0, keyword: 'component_name' },
-        { index: 1, keyword: 'event_name' },
-    ]);
+    const slot = literalArgumentSlot(source, invocation, position, [{ index: 0 }, { index: 1 }]);
     if (!slot) return;
     const facts = JSON.parse(itemFacts(source));
     const cls = facts.classes.find(cls => cls.name === className && cls.owner === null);
@@ -1426,8 +1423,7 @@ function formHandleCompletions(uri, handle, position, arguments_) {
     if (!form) return;
     let names = components(form.data).map(component => component.name).filter(name => !name.startsWith('$'));
     if (slot.index === 1) {
-        const component = invocation.values.find(item =>
-            item.keyword === 'component_name' || (item.index === 0 && !slot.hasLeadingComma))?.literal?.value;
+        const component = invocation.values.find(item => item.index === 0 && !slot.hasLeadingComma)?.literal?.value;
         if (!names.includes(component)) return { includePython: false, items: [] };
         const type = components(form.data).find(child => child.name === component)?.type;
         const target = formPropertyTarget(type?.replace(/^form:/, ''), form, forms, dependencyRoots);
