@@ -72,3 +72,101 @@ test('property setter decorators expand from @ and a partial property name', () 
     assert.equal(partial.find(item => item.label === 'foo.setter').textEdit.range.start.character, 5);
     assert(member.some(item => item.label === 'setter'));
 }));
+
+test('@handle and literal API arguments complete quoted literals without opening quotes', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const uri = 'file:///app/client_code/Home/__init__.py';
+        const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': JSON.stringify({
+                package_name: 'Main',
+                secrets: { api_key: { type: 'secret' }, enc_key: { type: 'key' } },
+                db_schema: { people: { columns: [{ name: 'name', type: 'string' }] } },
+            }),
+            '/app/server_code/srv.py': 'import anvil.server\n@anvil.server.callable\ndef my_func(x: int) -> int: return x\n',
+            '/app/client_code/Home/__init__.py': '',
+            '/app/client_code/Home/form_template.yaml': JSON.stringify({
+                class_name: 'Home', container: { type: 'ColumnPanel' },
+                components: [{ name: 'button_1', type: 'Button', properties: {} }],
+            }),
+        } });
+        const header = 'from ._anvil_designer import HomeTemplate\nimport anvil, anvil.server, anvil.secrets\nfrom anvil import handle\nfrom anvil.tables import app_tables\nlocal_value = 42\nname_col = "name"\nclass Home(HomeTemplate):\n';
+        const query = async marked => {
+            const offset = marked.indexOf('¦');
+            const source = marked.replace('¦', '');
+            const lines = source.slice(0, offset).split('\n');
+            await session.openDocument(uri, source);
+            return (await session.query('textDocument/completion', {
+                textDocument: { uri },
+                position: { line: lines.length - 1, character: lines.at(-1).length },
+                context: { autoImport: false },
+            })).result.items;
+        };
+        try {
+            return {
+                handleEmptyFirst: await query(header + '    @handle(¦)\n    def f(self, **e): pass\n'),
+                handleBareFirst: await query(header + '    @handle(bu¦)\n    def f(self, **e): pass\n'),
+                handleEmptyBeforeComma: await query(header + '    @handle(¦, "click")\n    def f(self, **e): pass\n'),
+                handleEmptySecond: await query(header + '    @handle("button_1", ¦)\n    def f(self, **e): pass\n'),
+                handleEmptySecondUnclosed: await query(header + '    @handle("button_1", ¦\n    def f(self, **e): pass\n'),
+                handleNoComma: await query(header + '    @handle("button_1" ¦)\n    def f(self, **e): pass\n'),
+                handleBareSecond: await query(header + '    @handle("button_1", cl¦)\n    def f(self, **e): pass\n'),
+                handleThirdSlotAfterEmpty: await query(header + '    @handle("button_1", , cl¦)\n    def f(self, **e): pass\n'),
+                handleParenFirstQuoted: await query(header + '    @handle(("button_1"), "cl¦")\n    def f(self, **e): pass\n'),
+                handleParenSecondQuoted: await query(header + '    @handle("button_1", ("cl¦"))\n    def f(self, **e): pass\n'),
+                handleParenFirstEmptySecond: await query(header + '    @handle(("button_1"), ¦)\n    def f(self, **e): pass\n'),
+                handleCommentedCommaQuoted: await query(header + '    @handle(\n        # Component, then event\n        "button_1", "cl¦",\n    )\n    def f(self, **e): pass\n'),
+                handleCommentedEmptySecond: await query(header + '    @handle(\n        "button_1", # Button handler\n        ¦\n    )\n    def f(self, **e): pass\n'),
+                handleInsideComment: await query(header + '    @handle("button_1", # Button handler ¦\n    )\n    def f(self, **e): pass\n'),
+                eventBeforeComma: await query(header + '    def f(self):\n        self.button_1.add_event_handler(¦, self.f)\n'),
+                openFormBeforeComma: await query(header + '    def f(self):\n        anvil.open_form(¦, x=1)\n'),
+                openFormBare: await query(header + '    def f(self):\n        anvil.open_form(Ho¦)\n'),
+                rpcBare: await query(header + '    def f(self):\n        anvil.server.call(my_¦)\n'),
+                rpcBeforeComma: await query(header + '    def f(self):\n        anvil.server.call(¦, 1)\n'),
+                secretKwEmpty: await query(header + '    def f(self):\n        anvil.secrets.get_secret(secret_name=¦)\n'),
+                secretKwBare: await query(header + '    def f(self):\n        anvil.secrets.get_secret(secret_name=ap¦)\n'),
+                keyKwEmpty: await query(header + '    def f(self):\n        anvil.secrets.encrypt_with_key(key_name=¦, value="x")\n'),
+                alignBare: await query(header + '    def f(self):\n        self.button_1.align = le¦\n'),
+                rowKeyBare: await query(header + '    def f(self):\n        row = app_tables.people.get()\n        assert row is not None\n        row[na¦]\n'),
+            };
+        } finally { session.dispose(); }
+    });
+    const labels = items => items.map(item => item.label);
+    assert.deepEqual(labels(result.handleEmptyFirst), ['"button_1"']);
+    assert.deepEqual(labels(result.handleBareFirst), ['"button_1"']);
+    assert.equal(result.handleBareFirst[0].textEdit.newText, '"button_1"');
+    assert.equal(result.handleBareFirst[0].textEdit.range.end.character - result.handleBareFirst[0].textEdit.range.start.character, 2);
+    assert.deepEqual(labels(result.handleEmptyBeforeComma), ['"button_1"']);
+    assert.deepEqual(labels(result.handleEmptySecond).sort(), ['"click"', '"hide"', '"show"']);
+    assert.deepEqual(labels(result.handleEmptySecondUnclosed).sort(), ['"click"', '"hide"', '"show"']);
+    assert.deepEqual(labels(result.handleNoComma), []);
+    assert.deepEqual(labels(result.handleBareSecond), ['"click"']);
+    assert.equal(result.handleBareSecond[0].textEdit.newText, '"click"');
+    assert.equal(result.handleBareSecond[0].textEdit.range.end.character - result.handleBareSecond[0].textEdit.range.start.character, 2);
+    assert(!labels(result.handleThirdSlotAfterEmpty).includes('"click"'));
+    assert.deepEqual(labels(result.handleParenFirstQuoted), ['click']);
+    assert.deepEqual(labels(result.handleParenSecondQuoted), ['click']);
+    assert.deepEqual(labels(result.handleParenFirstEmptySecond).sort(), ['"click"', '"hide"', '"show"']);
+    assert.deepEqual(labels(result.handleCommentedCommaQuoted), ['click']);
+    assert.deepEqual(labels(result.handleCommentedEmptySecond).sort(), ['"click"', '"hide"', '"show"']);
+    assert(!labels(result.handleInsideComment).includes('"click"'));
+    assert.deepEqual(labels(result.eventBeforeComma).sort(), ['"click"', '"hide"', '"show"']);
+    assert.equal(result.openFormBeforeComma[0].label, '"Home"');
+    assert(labels(result.openFormBeforeComma).includes('local_value'));
+    assert.equal(result.openFormBare[0].label, '"Home"');
+    assert.equal(result.openFormBare[0].textEdit.range.end.character - result.openFormBare[0].textEdit.range.start.character, 2);
+    assert(labels(result.openFormBare).includes('Home'));
+    assert.equal(result.rpcBare[0].label, '"my_func"');
+    assert.equal(result.rpcBare[0].textEdit.range.end.character - result.rpcBare[0].textEdit.range.start.character, 3);
+    assert.equal(result.rpcBeforeComma[0].label, '"my_func"');
+    assert.equal(result.secretKwEmpty[0].label, '"api_key"');
+    assert.equal(result.secretKwBare[0].label, '"api_key"');
+    assert.equal(result.secretKwBare[0].textEdit.range.end.character - result.secretKwBare[0].textEdit.range.start.character, 2);
+    assert.equal(result.keyKwEmpty[0].label, '"enc_key"');
+    assert.equal(result.alignBare[0].label, '"left"');
+    assert.equal(result.alignBare[0].textEdit.range.end.character - result.alignBare[0].textEdit.range.start.character, 2);
+    assert(labels(result.alignBare).includes('len'));
+    assert.equal(result.rowKeyBare[0].label, '"name"');
+    assert.equal(result.rowKeyBare[0].textEdit.range.end.character - result.rowKeyBare[0].textEdit.range.start.character, 2);
+    assert(labels(result.rowKeyBare).includes('name_col'));
+}));

@@ -547,8 +547,12 @@ function rowKeyCompletions(handle, position) {
     if (!tableRows?.length) return;
     const line = workspace.sourceText(handle).split('\n')[position.line];
     const prefix = line.slice(0, position.character);
-    const subscript = /\[\s*(?:(['"])((?:\\.|(?!\1)[^\\\n])*))?$/.exec(prefix);
+    const subscript = /\[\s*(?:(['"])((?:\\.|(?!\1)[^\\\n])*)|([\p{ID_Continue}]+))?$/u.exec(prefix);
     if (!subscript || subscript.index === 0) return;
+    const quote = subscript[1];
+    const bare = subscript[3];
+    const bareSuffix = bare ? line.slice(position.character).match(/^[\p{ID_Continue}]*/u)[0] : '';
+    if (bare && !isPythonIdentifier(bare + bareSuffix)) return;
     // ty infers schema-backed row classes, but its subscript completion does not
     // offer their Literal overload keys. Use the receiver's semantic type identity.
     const rowFor = target => tableRows.find(row => uriForPath(row.path) === target.uri && row.name === selectedName(target));
@@ -567,21 +571,24 @@ function rowKeyCompletions(handle, position) {
     for (const target of targets) {
         const keys = rowFor(target)?.keys;
         if (keys) {
-            const quote = subscript[1];
-            let end = position.character;
+            let end = position.character + bareSuffix.length;
             while (quote && end < line.length && line[end] !== quote) {
                 if (line[end] === '\\') end++;
                 end++;
             }
-            const typed = (subscript[2] ?? '').replace(/\\(['"\\])/g, '$1');
-            return keys.filter(key => key.startsWith(typed)).map(label => ({
-                label: quote ? label : JSON.stringify(label), kind: 5,
-                textEdit: {
-                    range: { start: { line: position.line, character: position.character - (subscript[2]?.length ?? 0) },
-                        end: { line: position.line, character: end } },
-                    newText: quote ? JSON.stringify(label).slice(1, -1).replaceAll("'", quote === "'" ? "\\'" : "'") : JSON.stringify(label),
-                },
-            }));
+            const typed = bare ?? (subscript[2] ?? '').replace(/\\(['"\\])/g, '$1');
+            const typedLength = bare?.length ?? subscript[2]?.length ?? 0;
+            return {
+                includePython: !!bare,
+                items: keys.filter(key => key.startsWith(typed)).map(label => ({
+                    label: quote ? label : JSON.stringify(label), kind: 5,
+                    textEdit: {
+                        range: { start: { line: position.line, character: position.character - typedLength },
+                            end: { line: position.line, character: end } },
+                        newText: quote ? JSON.stringify(label).slice(1, -1).replaceAll("'", quote === "'" ? "\\'" : "'") : JSON.stringify(label),
+                    },
+                })),
+            };
         }
     }
 }
@@ -1237,36 +1244,109 @@ function ensureHandlerTypes(needed) {
     } finally { if (isServer !== originalEnvironment) prepareApp(originalEnvironment); }
 }
 
+const positionBefore = (a, b) => a.line < b.line || (a.line === b.line && a.character <= b.character);
+const samePosition = (a, b) => a.line === b.line && a.character === b.character;
+// Strip only comments that end before the slice's end so a cursor inside an
+// unfinished comment never looks like whitespace or a comma separator.
+const stripCompletedComments = text => text.replace(/#[^\n]*(?=\n)/g, '');
+
+function sliceSource(source, start, end) {
+    const lines = source.split('\n');
+    return lines.slice(start.line, end.line + 1).map((line, index) =>
+        line.slice(index === 0 ? start.character : 0, start.line + index === end.line ? end.character : undefined)).join('\n');
+}
+
+function callAtPosition(source, calls, position) {
+    return calls.findLast(call => {
+        if (!positionBefore(call.range.start, position)) return false;
+        if (positionBefore(position, call.range.end)) return true;
+        // An unclosed call ends before trailing whitespace on the same line.
+        const line = source.split('\n')[call.range.end.line] ?? '';
+        return call.range.end.line === position.line &&
+            line[call.range.end.character] !== ')' &&
+            !line.slice(call.range.end.character, position.character).trim();
+    });
+}
+
+function literalValueTarget(source, value, position) {
+    if (value.literal && positionBefore(value.literal.range.start, position) && positionBefore(position, value.literal.range.end))
+        return value.literal;
+    if (value.keyword && samePosition(value.start, value.end) && positionBefore(value.start, position) &&
+        !stripCompletedComments(sliceSource(source, value.end, position)).trim())
+        return { empty: true };
+    if (!samePosition(value.start, value.end) && positionBefore(value.start, position) && positionBefore(position, value.end) &&
+        (value.isIdentifier || isPythonIdentifier(sliceSource(source, value.start, value.end))))
+        return { bare: true, range: { start: value.start, end: value.end } };
+}
+
+function literalArgumentSlot(source, invocation, position, slots) {
+    const ordered = [...invocation.values].sort((a, b) =>
+        positionBefore(a.argumentStart ?? a.start, b.argumentStart ?? b.start) ? -1 : 1);
+    const between = (start, end) => stripCompletedComments(sliceSource(source, start, end));
+    const hasLeadingComma = ordered.length > 0 &&
+        between(invocation.range.start, ordered[0].argumentStart ?? ordered[0].start).includes(',');
+    for (const slot of slots) {
+        const value = invocation.values.find(item => {
+            if (slot.keyword && item.keyword === slot.keyword) return true;
+            if (item.index !== slot.index || hasLeadingComma) return false;
+            return slot.index === 0 || (ordered[0]?.index === 0 && (between(ordered[0].end, item.start).match(/,/g) ?? []).length === 1);
+        });
+        if (value) {
+            const target = literalValueTarget(source, value, position);
+            if (target) return { ...slot, target, hasLeadingComma };
+        }
+    }
+    const slot0 = slots.find(slot => slot.index === 0);
+    if (slot0 && !(slot0.keyword && invocation.keywords.includes(slot0.keyword)) &&
+        !between(invocation.range.start, position).trim()) {
+        const first = ordered[0];
+        if (!first || (positionBefore(position, first.argumentStart ?? first.start) &&
+            /^\s*,[\s(]*$/.test(between(position, first.argumentStart ?? first.start))))
+            return { ...slot0, target: { empty: true }, hasLeadingComma };
+    }
+    const slot1 = slots.find(slot => slot.index === 1);
+    if (slot1 && !hasLeadingComma && !(slot1.keyword && invocation.keywords.includes(slot1.keyword))) {
+        const first = ordered[0];
+        if (first?.index === 0 && positionBefore(first.end, position) && /^[\s)]*,\s*$/.test(between(first.end, position))) {
+            const second = ordered[1];
+            if (!second || (positionBefore(position, second.argumentStart ?? second.start) &&
+                /^\s*,[\s(]*$/.test(between(position, second.argumentStart ?? second.start))))
+                return { ...slot1, target: { empty: true }, hasLeadingComma };
+        }
+    }
+}
+
 // Keep literal escaping and replacement ranges identical for contextual names,
 // events and suggested property values, including raw/concatenated strings.
 function literalCompletions(source, call, position, { names, preferredNames = [] }) {
-    const lines = source.split('\n');
-    const prefix = call.empty ? '' : lines.slice(call.range.start.line, position.line + 1).map((line, index) =>
-        line.slice(index === 0 ? call.range.start.character : 0, call.range.start.line + index === position.line ? position.character : undefined)).join('\n');
+    const quoted = !call.empty && !call.bare;
+    const prefix = call.empty ? '' : sliceSource(source, call.range.start, position);
     const escaped = label => JSON.stringify(label).slice(1, -1).replaceAll("'", call.quote === "'" ? "\\'" : "'");
     const preferred = new Set(preferredNames);
     const orderedNames = new Set([...preferred].sort().concat([...names].sort()));
-    return { includePython: !!call.empty, items: [...orderedNames]
-        .filter(label => call.empty || (call.raw ? label : escaped(label)).startsWith(prefix))
+    return { includePython: !quoted, items: [...orderedNames]
+        .filter(label => call.empty || (call.bare || call.raw ? label : escaped(label)).startsWith(prefix))
         // Quoted completions can return before the merged list gets its sort keys.
-        .map(label => ({ label: call.empty ? JSON.stringify(label) : label,
+        .map(label => ({ label: quoted ? label : JSON.stringify(label),
             sortText: preferred.size ? `${preferred.has(label) ? '0' : '1'}:${label}` : undefined, kind: 12, textEdit: {
             range: call.empty ? { start: position, end: position } : call.raw ? call.literalRange : call.range,
-            newText: call.raw || call.empty ? JSON.stringify(label) : escaped(label),
+            newText: !quoted || call.raw ? JSON.stringify(label) : escaped(label),
         } })) };
 }
 
 function propertyValueCompletions(handle, position, assignments) {
-    const before = (a, b) => a.line < b.line || a.line === b.line && a.character <= b.character;
     const source = workspace.sourceText(handle);
     const assignment = assignments.find(({ range, literal }) => literal
-        ? before(literal.range.start, position) && before(position, literal.range.end)
-        : JSON.stringify(range.start) === JSON.stringify(range.end) && range.start.line === position.line &&
-            range.start.character <= position.character && !source.split('\n')[position.line].slice(range.start.character, position.character).trim());
+        ? positionBefore(literal.range.start, position) && positionBefore(position, literal.range.end)
+        : samePosition(range.start, range.end)
+            ? range.start.line === position.line && range.start.character <= position.character &&
+                !source.split('\n')[position.line].slice(range.start.character, position.character).trim()
+            : positionBefore(range.start, position) && positionBefore(position, range.end) &&
+                isPythonIdentifier(sliceSource(source, range.start, range.end)));
     if (!assignment) return;
-    const empty = JSON.stringify(assignment.range.start) === JSON.stringify(assignment.range.end);
-    const call = empty ? { empty: true } : assignment.literal;
-    if (!call) return;
+    const call = assignment.literal ?? (samePosition(assignment.range.start, assignment.range.end)
+        ? { empty: true }
+        : { bare: true, range: assignment.range });
     const definitions = locations(workspace.gotoDefinition(handle, new ty.Position(assignment.position.line + 1, assignment.position.character + 1)));
     const names = definitions.flatMap(target => {
         const source = workspace.sourceText(fileHandle(target.uri));
@@ -1330,13 +1410,13 @@ function formHandleCompletions(uri, handle, position, arguments_) {
     const className = uri.startsWith('file:') && formClasses.get(pathForUri(uri));
     if (!className) return;
     const source = workspace.sourceText(handle);
-    const before = (a, b) => a.line < b.line || (a.line === b.line && a.character <= b.character);
-    const invocation = arguments_.find(call => before(call.range.start, position) && before(position, call.range.end));
+    const invocation = callAtPosition(source, arguments_, position);
     if (!invocation || apiFunction(handle, invocation.position) !== 'handle') return;
-    const index = invocation.values.findIndex(value => value.literal && before(value.literal.range.start, position) && before(position, value.literal.range.end));
-    const empty = !invocation.values.length;
-    if (index < 0 && !empty || index > 1) return;
-    const call = empty ? { ...invocation, empty: true } : invocation.values[index].literal;
+    const slot = literalArgumentSlot(source, invocation, position, [
+        { index: 0, keyword: 'component_name' },
+        { index: 1, keyword: 'event_name' },
+    ]);
+    if (!slot) return;
     const facts = JSON.parse(itemFacts(source));
     const cls = facts.classes.find(cls => cls.name === className && cls.owner === null);
     if (!cls || !facts.functions.some(fn => fn.owner === cls.id && fn.decorators.some(decorator =>
@@ -1345,8 +1425,9 @@ function formHandleCompletions(uri, handle, position, arguments_) {
     const form = forms.find(form => form.uri === uri);
     if (!form) return;
     let names = components(form.data).map(component => component.name).filter(name => !name.startsWith('$'));
-    if (index === 1) {
-        const component = invocation.values[0].literal?.value;
+    if (slot.index === 1) {
+        const component = invocation.values.find(item =>
+            item.keyword === 'component_name' || (item.index === 0 && !slot.hasLeadingComma))?.literal?.value;
         if (!names.includes(component)) return { includePython: false, items: [] };
         const type = components(form.data).find(child => child.name === component)?.type;
         const target = formPropertyTarget(type?.replace(/^form:/, ''), form, forms, dependencyRoots);
@@ -1364,7 +1445,7 @@ function formHandleCompletions(uri, handle, position, arguments_) {
         } finally { workspace.closeFile(probeHandle); }
         if (target) names.push(...(target.data.events ?? []).map(event => event.name));
     }
-    return literalCompletions(source, call, position, { names });
+    return { ...literalCompletions(source, slot.target, position, { names }), includePython: false };
 }
 
 // Imports are navigation links, not usages. Follow explicit local aliases too:
@@ -1490,21 +1571,17 @@ function formConstructorCompletions(handle, position, { arguments: calls, import
 }
 
 function namedArgumentCompletions(handle, position, calls) {
-    const before = (a, b) => a.line < b.line || (a.line === b.line && a.character <= b.character);
     const source = workspace.sourceText(handle);
-    const invocation = calls.filter(call => before(call.range.start, position) && before(position, call.range.end)).at(-1);
+    const invocation = callAtPosition(source, calls, position);
     if (!invocation) return;
     const api = apiFunction(handle, invocation.position);
     const parameters = { get_secret: 'secret_name', encrypt_with_key: 'key_name', decrypt_with_key: 'key_name',
         ...formNameParameters, call: null, call_s: null, launch_background_task: null,
         ...Object.fromEntries(eventMethods.map(name => [name, 'event_name'])) };
     if (!Object.hasOwn(parameters, api)) return;
-    const parameter = parameters[api];
-    const first = invocation.values.find(value => value.index === 0 || parameter !== null && value.keyword === parameter);
-    const empty = !invocation.values.length;
-    const bareEvent = eventMethods.includes(api) && first?.isIdentifier && before(first.start, position) && before(position, first.end);
-    if (!empty && !bareEvent && (!first?.literal || !before(first.literal.range.start, position) || !before(position, first.literal.range.end))) return;
-    const call = empty || bareEvent ? { empty: true } : first.literal;
+    const slot = literalArgumentSlot(source, invocation, position, [{ index: 0, keyword: parameters[api] }]);
+    if (!slot) return;
+    const call = slot.target;
     let names;
     if (eventMethods.includes(api)) {
         const targets = locations(workspace.gotoDefinition(handle, new ty.Position(invocation.position.line + 1, invocation.position.character + 1)));
@@ -1523,12 +1600,6 @@ function namedArgumentCompletions(handle, position, calls) {
         names = registrations()[api === 'launch_background_task' ? 'tasks' : 'callables'].map(item => item.name);
     }
     const result = literalCompletions(source, call, position, { names });
-    if (bareEvent) {
-        const prefix = source.split('\n')[position.line].slice(first.start.character, position.character);
-        result.items = result.items.filter(item => JSON.parse(item.label).startsWith(prefix)).map(item => ({
-            ...item, textEdit: { ...item.textEdit, range: { start: first.start, end: first.end } },
-        }));
-    }
     return eventMethods.includes(api) ? { ...result, includePython: false } : result;
 }
 
@@ -2568,7 +2639,7 @@ function request(method, params) {
         const constructor = names ? undefined : formConstructorCompletions(handle, position, calls);
         let completionHandle = fileHandle(params.textDocument.uri);
         const keys = names ? undefined : rowKeyCompletions(completionHandle, position);
-        if (keys) return { isIncomplete: false, items: params.context?.autoImport === 'only' ? [] : keys.flatMap(item => mapItem(item) ?? []) };
+        if (keys && !keys.includePython) return { isIncomplete: false, items: params.context?.autoImport === 'only' ? [] : keys.items.flatMap(item => mapItem(item) ?? []) };
         const rpcArguments = names ? undefined : rpcArgumentCompletions(fileHandle(params.textDocument.uri), position, calls);
         completionHandle = fileHandle(params.textDocument.uri);
         // Completion has no declaration origin. This exact name/type pair
@@ -2670,7 +2741,7 @@ function request(method, params) {
         const imports = importCompletions(fileHandle(params.textDocument.uri), position);
         const columns = names ? [] : queryColumnCompletions(fileHandle(params.textDocument.uri), position, calls.arguments);
         const decorators = decoratorCompletions(fileHandle(params.textDocument.uri), position, { imports: calls.imports, items });
-        return { isIncomplete: false, items: [...decorators, ...imports, ...(names?.items ?? []), ...(constructor ?? []), ...(rpcArguments ?? []), ...columns].flatMap(item => mapItem(item) ?? []).concat(items).map((item, index) =>
+        return { isIncomplete: false, items: [...decorators, ...imports, ...(names?.items ?? []), ...(keys?.items ?? []), ...(constructor ?? []), ...(rpcArguments ?? []), ...columns].flatMap(item => mapItem(item) ?? []).concat(items).map((item, index) =>
             ({ ...item, sortText: String(index).padStart(8, '0') })) };
     }
     throw new Error(`Unsupported ty browser request: ${method}`);
