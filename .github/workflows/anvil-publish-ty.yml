@@ -1,0 +1,165 @@
+name: Publish Anvil native Ty packages
+
+on:
+  push:
+    tags:
+      - "anvil-ty-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anvil-publish-ty-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify collected release and publish to npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          package-manager-cache: false
+          node-version: "26"
+
+      - name: Verify npm supports OIDC trusted publishing
+        run: |
+          set -euo pipefail
+          npm_ver=$(npm --version)
+          echo "Bundled npm version: $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error(`npm >= 11.5.1 required for OIDC trusted publishing; got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$npm_ver"
+
+      - name: Validate tag, package metadata, and branch policy
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag_version="${TAG_NAME#anvil-ty-v}"
+
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const expected = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("anvil/npm/package.json", "utf8"));
+            assert.equal(pkg.name, "@anvil-works/anvil-ty");
+            assert.equal(pkg.version, expected, `anvil/npm/package.json version (${pkg.version}) != tag (${expected})`);
+            for (const [dep, ver] of Object.entries(pkg.optionalDependencies ?? {})) {
+              assert.equal(ver, expected, `optionalDependencies[${dep}] (${ver}) != tag (${expected})`);
+            }
+            const cargo = fs.readFileSync("anvil/native/Cargo.toml", "utf8");
+            const match = cargo.match(/^version\s*=\s*"([^"]+)"/m);
+            assert.ok(match, "Could not find version in anvil/native/Cargo.toml");
+            assert.equal(match[1], expected, `anvil/native/Cargo.toml version (${match[1]}) != tag (${expected})`);
+          ' "$tag_version"
+
+          if [[ "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            dist_tag="latest"
+          elif [[ "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-canary\.(0|[1-9][0-9]*)$ ]]; then
+            dist_tag="canary"
+          elif [[ "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.(0|[1-9][0-9]*)$ ]]; then
+            dist_tag="dev"
+          else
+            echo "Unsupported release version format: $tag_version" >&2
+            exit 1
+          fi
+
+          if [[ "$dist_tag" == "latest" ]]; then
+            status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...anvil" --jq '.status')
+            if [[ "$status" != "identical" && "$status" != "ahead" ]]; then
+              echo "Stable (latest) releases must be tagged from anvil (compare status: $status)." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "version=$tag_version"
+            echo "dist_tag=$dist_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Locate passing anvil-release.yml run for this commit
+        id: build_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$DIST_TAG" == "latest" ]]; then
+            jq_filter='.workflow_runs | map(select(.conclusion == "success" and .event != "pull_request" and .head_branch == "anvil")) | .[0].id // empty'
+          else
+            jq_filter='.workflow_runs | map(select(.conclusion == "success" and .event != "pull_request")) | .[0].id // empty'
+          fi
+
+          run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/anvil-release.yml/runs?head_sha=${GITHUB_SHA}&status=success&per_page=20" --jq "$jq_filter")
+          if [[ -z "$run_id" ]]; then
+            echo "No passing non-PR anvil-release.yml run found for commit ${GITHUB_SHA}." >&2
+            echo "Push the commit to anvil and wait for anvil-release.yml to succeed before tagging." >&2
+            exit 1
+          fi
+          echo "Using anvil-release.yml run ID: $run_id"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify collected release artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.build_run.outputs.run_id }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/anvil-ty-release"
+          mkdir -p "$out_dir"
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name anvil-ty-release --dir "$out_dir"
+
+          cd "$out_dir"
+          sha256sum -c SHA256SUMS
+
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const release = JSON.parse(fs.readFileSync("RELEASE.json", "utf8"));
+            assert.equal(release.version, process.env.EXPECTED_VERSION, "RELEASE.json version mismatch");
+            assert.equal(release.source_revision, process.env.GITHUB_SHA, "RELEASE.json source_revision mismatch");
+            assert.equal(release.packages.length, 6, `Expected 6 packages, got ${release.packages.length}`);
+          '
+
+      - name: Publish platform packages then wrapper via OIDC
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/anvil-ty-release"
+
+          publish_if_missing() {
+            local pkg="$1"
+            local tgz="$2"
+            if npm view "${pkg}@${VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VERSION} (already published)."
+              return 0
+            fi
+            echo "Publishing ${pkg}@${VERSION} (${tgz}) with tag ${DIST_TAG}..."
+            npm publish "$tgz" --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org
+          }
+
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            publish_if_missing "@anvil-works/anvil-ty-${platform}" "anvil-works-anvil-ty-${platform}-${VERSION}.tgz"
+          done
+
+          publish_if_missing "@anvil-works/anvil-ty" "anvil-works-anvil-ty-${VERSION}.tgz"
