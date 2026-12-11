@@ -156,11 +156,8 @@ pub fn completion_with_receiver<'db>(
                         program_file,
                         &parsed,
                         scoped,
-                        |module_name: &ModuleName, symbol: &str| {
-                            ImportRequest::import_from(module_name.as_str(), symbol)
-                        },
                         exclude_implicit_wildcard_reexports,
-                        &mut completions,
+                        AutoImportTargets::Completions(&mut completions),
                     );
                 }
             }
@@ -294,7 +291,11 @@ impl<'db> Completions<'db> {
         env: &ProgramEnvironment<'db>,
         completion: SemanticCompletion<'db>,
     ) -> bool {
-        self.add(CompletionBuilder::from_semantic_completion(
+        // Constructing the builder looks up the definition and its docstring.
+        if !self.query.is_match(completion.name.as_str()) {
+            return false;
+        }
+        self.add_skip_query(CompletionBuilder::from_semantic_completion(
             db, env, completion,
         ))
     }
@@ -855,7 +856,7 @@ impl<'m> Context<'m> {
         source: &'m SourceText,
         offset: TextSize,
     ) -> Option<Context<'m>> {
-        let cursor = ContextCursor::new(parsed, source, offset);
+        let cursor = ContextCursor::new(db, parsed, source, offset);
         if cursor.is_in_comment() {
             return None;
         }
@@ -864,11 +865,9 @@ impl<'m> Context<'m> {
             ContextKind::Keywords(keywords)
         } else if cursor.is_in_definition_place() {
             return None;
-        } else if let Some(import) = ImportStatement::detect(
-            db,
-            ImportingFile::File(file.file(db), file.resolver_environment(db)),
-            &cursor,
-        ) {
+        } else if let Some(import) =
+            ImportStatement::detect(db, file.as_importing_file(db), &cursor)
+        {
             ContextKind::Import(import)
         } else {
             let target_token = CompletionTargetTokens::find(&cursor)?;
@@ -950,6 +949,8 @@ struct ContextCursor<'m> {
     /// When empty, this is just an empty range at the
     /// position of the cursor.
     range: TextRange,
+    /// All tokens in the module.
+    tokens: &'m Tokens,
     /// The tokens that appear before the cursor.
     tokens_before: &'m [Token],
     /// The covering node based on `parsed` and `range`.
@@ -1022,11 +1023,13 @@ impl<'m> ContextCursor<'m> {
 
     /// Returns information about the context of the cursor.
     fn new(
+        db: &dyn Db,
         parsed: &'m ParsedModuleRef,
         source: &'m SourceText,
         offset: TextSize,
     ) -> ContextCursor<'m> {
-        let tokens_before = tokens_start_before(parsed.tokens(), offset);
+        let tokens = parsed.tokens(db);
+        let tokens_before = tokens_start_before(tokens, offset);
         let Some(range) = ContextCursor::find_typed_text_range(tokens_before, offset) else {
             let range = TextRange::empty(offset);
             let covering_node = covering_node(parsed.syntax().into(), range);
@@ -1036,6 +1039,7 @@ impl<'m> ContextCursor<'m> {
                 typed: None,
                 offset,
                 range,
+                tokens,
                 tokens_before,
                 covering_node,
             };
@@ -1054,6 +1058,7 @@ impl<'m> ContextCursor<'m> {
             typed: Some(text),
             offset,
             range,
+            tokens,
             tokens_before,
             covering_node,
         }
@@ -1171,8 +1176,7 @@ impl<'m> ContextCursor<'m> {
     }
 
     fn next_token_is_open_parenthesis(&self) -> bool {
-        self.parsed
-            .tokens()
+        self.tokens
             .at_offset(self.offset)
             .last()
             .is_some_and(|token| token.kind() == TokenKind::Lpar)
@@ -1239,6 +1243,10 @@ impl<'m> ContextCursor<'m> {
     /// E.g. naming a parameter, type parameter, or `for` `<name>`).
     fn is_in_variable_binding(&self) -> bool {
         self.covering_node.ancestors().any(|node| match node {
+            ast::AnyNodeRef::Alias(alias) => alias
+                .asname
+                .as_ref()
+                .is_some_and(|name| name.range.contains_range(self.range)),
             ast::AnyNodeRef::Parameter(param) => param.name.range.contains_range(self.range),
             ast::AnyNodeRef::TypeParamTypeVar(type_param) => {
                 type_param.name.range.contains_range(self.range)
@@ -1275,15 +1283,13 @@ impl<'m> ContextCursor<'m> {
         parent: AnyNodeRef,
     ) -> impl Iterator<Item = &Token> {
         let right_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .in_range(TextRange::new(range.end(), parent.end()))
             .iter()
             .filter(|token| !token.kind().is_trivia())
             .take_while(|token| token.kind() == TokenKind::Rpar);
         let left_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .before(range.start())
             .iter()
             .rev()
@@ -1341,8 +1347,7 @@ impl<'m> ContextCursor<'m> {
         }
 
         let Some(next) = self
-            .parsed
-            .tokens()
+            .tokens
             .after(self.offset)
             .iter()
             .find(|token| !token.kind().is_trivia())
@@ -1397,8 +1402,7 @@ impl<'m> ContextCursor<'m> {
         if token.kind() == TokenKind::Newline
             || token.end() >= start
             || self
-                .parsed
-                .tokens()
+                .tokens
                 .in_range(TextRange::new(token.end(), start))
                 .iter()
                 .any(|token| !token.kind().is_trivia())
@@ -1700,10 +1704,6 @@ impl UserQuery {
         let pattern = QueryPattern::exactly(name);
         let exact = Some(name.into());
         UserQuery { pattern, exact }
-    }
-
-    fn will_match_everything(&self) -> bool {
-        self.pattern.will_match_everything()
     }
 
     fn is_match(&self, name: &str) -> bool {
@@ -2136,12 +2136,12 @@ fn is_type_check_only_module<'db>(
     // though the actual module is a third-party package. Since the bundled stub
     // takes precedence during module resolution, look past it to check whether a
     // corresponding runtime module is also available from the project or site-packages.
-    let importing_file = ImportingFile::File(
-        importing_from.file(db),
-        importing_from.resolver_environment(db),
-    );
-    resolve_real_shadowable_module(db, importing_file, &KnownModule::TypingExtensions.name())
-        .is_none()
+    resolve_real_shadowable_module(
+        db,
+        importing_from.as_importing_file(db),
+        &KnownModule::TypingExtensions.name(),
+    )
+    .is_none()
 }
 
 /// An instruction to indicate an ordering preference.
@@ -2314,13 +2314,12 @@ fn detect_set_function_args<'m>(cursor: &ContextCursor<'m>) -> FxHashSet<&'m str
             ast::AnyNodeRef::Arguments(args) => Some(args),
             _ => None,
         })
-        .map(|args| {
+        .map_or_default(|args| {
             args.keywords
                 .iter()
                 .filter_map(|kw| kw.arg.as_ref().map(|ident| ident.id.as_str()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 pub(crate) struct ImportEdit {
@@ -2336,41 +2335,23 @@ pub(crate) fn unresolved_fixes<'db>(
     symbol: &str,
     node: AnyNodeRef,
 ) -> Vec<ImportEdit> {
-    let mut results = Vec::new();
-    let scoped = ScopedTarget { node };
     let query = UserQuery::exactly(symbol);
-    let ctx = CollectionContext::none();
-
-    // Request imports we could add to put the symbol in scope
-    let mut completions = Completions::new(db, file, ctx.clone(), query.clone());
+    let mut imports = Completions::new(db, file, CollectionContext::none(), query.clone());
+    let mut qualifications = Completions::new(db, file, CollectionContext::none(), query);
     add_unimported_completions(
         db,
         file,
         parsed,
-        scoped,
-        |module_name: &ModuleName, symbol: &str| {
-            ImportRequest::import_from(module_name.as_str(), symbol).force()
-        },
+        ScopedTarget { node },
         false,
-        &mut completions,
-    );
-    results.extend(completions.into_imports());
-
-    // Request qualifications we could apply to the symbol to make it resolve
-    let mut completions = Completions::new(db, file, ctx, query);
-    add_unimported_completions(
-        db,
-        file,
-        parsed,
-        scoped,
-        |module_name: &ModuleName, symbol: &str| {
-            ImportRequest::import(module_name.as_str(), symbol).force()
+        AutoImportTargets::QuickFixes {
+            imports: &mut imports,
+            qualifications: &mut qualifications,
         },
-        false,
-        &mut completions,
     );
-    results.extend(completions.into_qualifications(node.range()));
 
+    let mut results = imports.into_imports();
+    results.extend(qualifications.into_qualifications(node.range()));
     results
 }
 
@@ -2471,27 +2452,35 @@ fn add_string_literal_completions<'db>(
     }
 }
 
-/// Adds completions not in scope.
-///
-/// `scoped` should be information about the identified scope
-/// in which the cursor is currently placed.
-///
-/// The completions returned will auto-insert import statements
-/// when selected into `File`.
+enum AutoImportTargets<'a, 'db> {
+    Completions(&'a mut Completions<'db>),
+    /// Rank imports and qualifications independently, but share the symbol search and scope.
+    QuickFixes {
+        imports: &'a mut Completions<'db>,
+        qualifications: &'a mut Completions<'db>,
+    },
+}
+
+/// Find importable symbols once, even when a quick fix needs both import styles.
 fn add_unimported_completions<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     parsed: &ParsedModuleRef,
     scoped: ScopedTarget<'_>,
-    create_import_request: impl for<'a> Fn(&'a ModuleName, &'a str) -> ImportRequest<'a>,
     exclude_implicit_wildcard_reexports: bool,
-    completions: &mut Completions<'db>,
+    mut targets: AutoImportTargets<'_, 'db>,
 ) {
-    // This is redundant since `all_symbols` will also bail
-    // when the query can match everything. But we bail here
-    // to avoid building an `Importer` and other plausibly
-    // costly work when we know we won't use it.
-    if completions.query.will_match_everything() {
+    let query = match &targets {
+        AutoImportTargets::Completions(completions) => &completions.query,
+        AutoImportTargets::QuickFixes { imports, .. } => &imports.query,
+    };
+    let symbols = completion_symbols(
+        db,
+        file,
+        &query.pattern,
+        exclude_implicit_wildcard_reexports,
+    );
+    if symbols.is_empty() {
         return;
     }
 
@@ -2500,45 +2489,50 @@ fn add_unimported_completions<'db>(
     let members = importer.members_in_scope_at(scoped.node, scoped.node.start());
     let importing_file = ImportingFile::File(source_file, file.resolver_environment(db));
 
-    for symbol in completion_symbols(
-        db,
-        file,
-        &completions.query.pattern,
-        exclude_implicit_wildcard_reexports,
-    ) {
+    for symbol in symbols {
         if symbol.file() == source_file || symbol.module().is_known(db, KnownModule::Builtins) {
             continue;
         }
 
         let module_name = symbol.module().name(db);
-        let (name, request) = symbol
-            .name_in_file()
-            .map(|name| (name, create_import_request(module_name, name)))
-            .unwrap_or_else(|| {
-                let name = module_name.as_str();
-                (name, ImportRequest::module(name))
-            });
+        let module = module_name.as_str();
+        let member = symbol.name_in_file();
+        let add = |target: &mut Completions<'db>, request: Option<ImportRequest<'_>>| {
+            let request = request.unwrap_or(ImportRequest::module(module));
+            if members.satisfies(db, importing_file, &request) {
+                return;
+            }
 
-        // Don't suggest symbols that are already imported.
-        if members.satisfies(db, importing_file, &request) {
-            continue;
+            let action = importer.import(request, &members);
+            // We use `add_skip_query` because `all_symbols` has already matched the query.
+            target.add_skip_query(
+                Completion::builder(member.unwrap_or(module))
+                    .qualified(symbol.qualified())
+                    .insert(action.symbol_text())
+                    .kind(symbol.kind().to_completion_kind())
+                    .module_name(module_name)
+                    .import(action.import().cloned())
+                    .deprecated(symbol.deprecated())
+                    .type_check_only(is_type_check_only_module(db, file, symbol.module()))
+                    .module_dependency_kind(ModuleDependencyKind::from_module(db, symbol.module())),
+            );
+        };
+        let from_import = member.map(|name| ImportRequest::import_from(module, name));
+        match &mut targets {
+            AutoImportTargets::Completions(completions) => {
+                add(completions, from_import);
+            }
+            AutoImportTargets::QuickFixes {
+                imports,
+                qualifications,
+            } => {
+                add(imports, from_import.map(ImportRequest::force));
+                add(
+                    qualifications,
+                    member.map(|name| ImportRequest::import(module, name).force()),
+                );
+            }
         }
-
-        let import_action = importer.import(request, &members);
-
-        // N.B. We use `add_skip_query` here because `all_symbols`
-        // already takes our query into account.
-        completions.add_skip_query(
-            Completion::builder(name)
-                .qualified(symbol.qualified())
-                .insert(import_action.symbol_text())
-                .kind(symbol.kind().to_completion_kind())
-                .module_name(module_name)
-                .import(import_action.import().cloned())
-                .deprecated(symbol.deprecated())
-                .type_check_only(is_type_check_only_module(db, file, symbol.module()))
-                .module_dependency_kind(ModuleDependencyKind::from_module(db, symbol.module())),
-        );
     }
 }
 
@@ -2921,6 +2915,8 @@ impl<'a> ImportStatement<'a> {
         // Usually either `from foo imp<CURSOR>`
         // or `import foo a<CURSOR>`.
         let mut incomplete_as_or_import = false;
+        // Whether the cursor is at the name being defined by `as`.
+        let mut completing_alias = false;
         for token in cursor.tokens_before.iter().rev().take(Self::LIMIT) {
             if token.kind().is_trivia() {
                 continue;
@@ -2945,7 +2941,10 @@ impl<'a> ImportStatement<'a> {
                 (S::Start | S::FirstName | S::AdjacentName, TK::Comma) => S::NameList,
                 (S::Start | S::FirstName | S::AdjacentName, TK::Dot) => S::InitialDot,
                 (S::Start | S::FirstName | S::AdjacentName, TK::Ellipsis) => S::FromEllipsisName,
-                (S::Start | S::FirstName, TK::As) => S::As,
+                (S::Start | S::FirstName, TK::As) => {
+                    completing_alias = true;
+                    S::As
+                }
                 (S::Start | S::AdjacentName, TK::From) => S::From,
                 (S::FirstName, TK::From) => S::From,
                 (S::FirstName, TK::Identifier) => S::AdjacentName,
@@ -2994,6 +2993,7 @@ impl<'a> ImportStatement<'a> {
                 (S::AsName, TK::Dot) => S::AsDottedNameDot,
                 (S::AsName, TK::Import) => S::Import,
                 (S::AsName, TK::Comma) => S::NameList,
+                (S::AsName, TK::Lpar) if !completing_alias => S::FromLpar,
 
                 // This is the mini state machine for handling
                 // `dotted_as_names`. We enter it when we see
@@ -3514,6 +3514,7 @@ mod tests {
     use ruff_python_ast::helpers::is_dunder;
     use ruff_python_ast::token::{TokenKind, Tokens};
     use ruff_python_parser::{Mode, ParseOptions};
+    use ruff_python_trivia::textwrap::dedent;
     use ty_module_resolver::ModuleName;
 
     use crate::CompletionCapabilities;
@@ -5237,7 +5238,7 @@ Meta.<CURSOR>
                 __getattribute__ :: def __getattribute__(self, name: str, /) -> Any
                 __getstate__ :: def __getstate__(self) -> object
                 __hash__ :: def __hash__(self) -> int
-                __init__ :: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: dict[str, Any], /, **kwds: Any) -> None]
+                __init__ :: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: dict[str, Any] | frozendict[str, Any], /, **kwds: Any) -> None]
                 __init_subclass__ :: bound method <class 'Meta'>.__init_subclass__() -> None
                 __instancecheck__ :: def __instancecheck__(self, instance: Any, /) -> bool
                 __itemsize__ :: int
@@ -5646,6 +5647,29 @@ foo(b<CURSOR>
         barbaz=
         baz=
         "
+        );
+    }
+
+    #[test]
+    fn call_keyword_argument_specialized_in_unmatched_overload() {
+        let builder = completion_test_builder(
+            r#"
+from typing import Literal, overload
+
+@overload
+def select[T](key: Literal["number"], value: T, *, fallback: T | None = None) -> T: ...
+@overload
+def select(key: Literal["text"], value: str) -> str: ...
+def select(key, value, *, fallback=None): return value
+
+def use(value: str):
+    select("text", value, <CURSOR>)
+"#,
+        );
+
+        assert_snapshot!(
+            builder.filter(|c| c.name == "fallback").type_signatures().build().snapshot(),
+            @"fallback= :: str | None"
         );
     }
 
@@ -6841,6 +6865,37 @@ from sys import (
 ",
         );
         builder.build().contains("getsizeof");
+    }
+
+    #[test]
+    fn parenthesized_import_after_alias_completes_without_import_edit() {
+        let builder = completion_test_builder(&dedent(
+            "
+            from datetime import (
+                date as _date,
+                timede<CURSOR>
+            )
+            ",
+        ))
+        .imports()
+        .filter(|completion| completion.name == "timedelta");
+
+        assert_snapshot!(builder.build().snapshot(), @"timedelta :: <no import edit>");
+    }
+
+    #[test]
+    fn parenthesized_import_alias_on_next_line_does_not_complete_members() {
+        let builder = completion_test_builder(&dedent(
+            "
+            from datetime import (
+                date as
+                timede<CURSOR>
+            )
+            ",
+        ))
+        .skip_auto_import();
+
+        builder.build().not_contains("timedelta");
     }
 
     #[test]
@@ -8051,6 +8106,38 @@ func("<CURSOR>")
     }
 
     #[test]
+    fn string_literal_completions_follow_earlier_overload_arguments() {
+        for (call, expected) in [
+            (r#"func(0, "<CURSOR>")"#, "read"),
+            (r#"func(1, "<CURSOR>")"#, "write"),
+            (r#"func(1, "<CURSOR>"#, "write"),
+            (r#"func(1, "<CURSOR>read")"#, "write"),
+            (r#"func(2, "<CURSOR>")"#, "<No completions found>"),
+            (r#"func(3, "<CURSOR>")"#, "read\nwrite"),
+            (r#"func(key, "<CURSOR>")"#, "read\nwrite"),
+        ] {
+            let source = format!(
+                r#"
+from typing import Literal, overload
+
+@overload
+def func(key: Literal[0], mode: Literal["read"]) -> int: ...
+@overload
+def func(key: Literal[1], mode: Literal["write"]) -> str: ...
+@overload
+def func(key: Literal[2], mode: str) -> str: ...
+def func(key: int, mode: str) -> int | str: ...
+
+def example(key: Literal[0, 1]):
+    {call}
+"#
+            );
+            let builder = completion_test_builder(&source);
+            assert_eq!(builder.build().snapshot(), expected, "{call}");
+        }
+    }
+
+    #[test]
     fn string_literal_completions_overloaded_generic_function_argument() {
         let builder = completion_test_builder(
             r#"
@@ -8939,6 +9026,20 @@ from collections import defaultdict as f<CURSOR>
             builder.build().snapshot(),
             @"<No completions found>",
         );
+    }
+
+    #[test]
+    fn typing_import_alias_on_next_line_suppresses_completions() {
+        let builder = completion_test_builder(&ruff_python_trivia::textwrap::dedent(
+            "
+            from datetime import (
+                date as
+                timede<CURSOR>
+            )
+            ",
+        ));
+
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found>");
     }
 
     #[test]

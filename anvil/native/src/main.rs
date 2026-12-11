@@ -105,7 +105,7 @@ fn diagnostic(
     let severity = match item.severity() {
         Severity::Fatal | Severity::Error => "error",
         Severity::Warning => "warning",
-        Severity::Info => "information",
+        Severity::Info | Severity::Hint => "information",
     };
     let mut output = json!({"severity": severity, "message": format!("{}: {}", item.id(), item.concise_message()), "rule": item.id().to_string()});
     if let Some(span) = item.primary_span() {
@@ -462,6 +462,7 @@ fn validate(app: &Path, files: &[PathBuf]) -> Result<Vec<Value>> {
             json!({"environment": {"python-version": python_version.to_string(), "root": roots, "extra-paths": [user_stubs], "python": python},
                 "analysis": {"respect-type-ignore-comments": policy.type_ignores()},
                 "rules": policy.ty_rules()}),
+            ty_python_semantic::default_lint_registry(),
         )?;
         let mut metadata = ProjectMetadata::new(environment, root.clone());
         metadata.set_override_options(options);
@@ -472,7 +473,7 @@ fn validate(app: &Path, files: &[PathBuf]) -> Result<Vec<Value>> {
             .collect::<Result<Vec<_>>>()?;
         db.project().set_included_paths(&mut db, paths);
         // Match ty's one-shot CLI: immutable inputs and no incremental query eviction.
-        ruff_db::disable_lru(&mut db);
+        ruff_db::disable_eviction(&mut db);
         db.freeze_open_files();
         db.freeze();
         if environment == "server" {

@@ -24,7 +24,7 @@ pub(crate) fn apply(
     let index = line_index(db, file);
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
     let first_code = parsed
-        .tokens()
+        .tokens(db)
         .iter()
         .find(|token| {
             !token.kind().is_trivia()
@@ -36,7 +36,7 @@ pub(crate) fn apply(
         .map(Ranged::start);
     let mut file_ignore = None;
     let ignored: HashMap<_, _> = parsed
-        .tokens()
+        .tokens(db)
         .iter()
         .filter(|token| token.kind().is_comment())
         .filter_map(|token| {
