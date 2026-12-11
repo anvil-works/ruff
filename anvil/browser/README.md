@@ -132,7 +132,7 @@ By default, unresolved absolute external server imports are informational: the
 browser may lack declarations for an installed library. Relative imports, Anvil/app
 package imports and stdlib imports retain native errors. The informational message
 asks the user to check installation; it does not claim that an unresolved package
-is installed. Explicit `unresolved-import` or `all` rule settings take precedence.
+is installed. Explicit `import-not-found` (or legacy `unresolved-import`) or `all` rule settings take precedence.
 Unavailable declarations retain Ty's gradual Unknown inference; resolved types
 are not replaced with Any. Configured `allowed-unresolved-imports` uses native Ty
 semantics. Client imports retain the existing Skulpt checks.

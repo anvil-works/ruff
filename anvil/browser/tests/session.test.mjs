@@ -591,7 +591,7 @@ test('unopened dependencies supply inferred types and readable sources without b
     assert.equal(result.source.result.text, 'def greet(): return "Hello"\n');
     assert.equal(result.source.result.readOnly, true);
     assert.match(result.refused, /read.only/i);
-    assert(result.removed.result.items.some(item => item.code === 'unresolved-import'));
+    assert(result.removed.result.items.some(item => item.code === 'import-not-found'));
 }));
 
 test('dependencies added and reloaded after an unresolved import refresh inference', () => withBrowser(async page => {
@@ -627,11 +627,11 @@ test('dependencies added and reloaded after an unresolved import refresh inferen
             return { missing: missing.result, added, reloaded, removed: removed.result, tasks: tasks.result, removedTasks };
         } finally { session.dispose(); }
     });
-    assert(result.missing.items.some(item => item.code === 'unresolved-import'));
+    assert(result.missing.items.some(item => item.code === 'import-not-found'));
     assert(result.added.includes('upper'), JSON.stringify(result.added));
     assert(result.reloaded.includes('bit_length'));
     assert(!result.reloaded.includes('upper'));
-    assert(result.removed.items.some(item => item.code === 'unresolved-import'));
+    assert(result.removed.items.some(item => item.code === 'import-not-found'));
     assert(result.tasks.some(task => task.name === 'nightly'));
     assert.deepEqual(result.removedTasks, []);
 }));
@@ -867,8 +867,8 @@ test('client and server queries use separate module ownership and never expose s
     assert(!result.server.result.items.some(item => item.label === 'upper'));
     assert.equal(result.definition.result[0].uri, 'file:///app/server_code/shared.py');
     assert(result.clientAgain.result.items.some(item => item.label === 'upper'));
-    assert.deepEqual(result.illegal.result.items.filter(item => item.code === 'unresolved-import').map(item => item.range.start.line), [0, 1]);
-    assert(result.nested.result.items.some(item => item.code === 'unresolved-import'));
+    assert.deepEqual(result.illegal.result.items.filter(item => item.code === 'import-not-found').map(item => item.range.start.line), [0, 1]);
+    assert(result.nested.result.items.some(item => item.code === 'import-not-found'));
     assert(result.stubSource.result.text.includes('def call('));
     assert.equal(result.stubSource.result.readOnly, true);
     assert(result.choice.result.items.some(item => item.label === 'bit_length'));
@@ -1393,7 +1393,7 @@ test('RPC and task name completion follows semantic aliases and current server r
     assert.deepEqual(result.comment.result.items.find(item => item.label === '"public_name"').textEdit, {
         range: { start: { line: 2, character: 9 }, end: { line: 2, character: 9 } }, newText: '"public_name"',
     });
-    assert(!result.client.result.items.some(item => item.code === 'unresolved-import'));
+    assert(!result.client.result.items.some(item => item.code === 'import-not-found'));
 }));
 
 test('RPC contracts preserve signatures and native argument checks in the client runtime', () => withBrowser(async page => {

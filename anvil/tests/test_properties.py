@@ -116,7 +116,7 @@ class OwnedProperties(unittest.TestCase):
         result, events = self.validate(path)
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         self.assertIn(
-            "invalid-property-type-override",
+            "incompatible-property-override",
             [issue["rule"] for issue in events[-1]["data"]["issues"]],
             events,
         )

@@ -295,7 +295,7 @@ class ValidateIntegration(unittest.TestCase):
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         issues = events[-1]["data"]["issues"]
         self.assertTrue(
-            any(issue.get("rule") == "unresolved-import" for issue in issues), issues
+            any(issue.get("rule") == "import-not-found" for issue in issues), issues
         )
 
     @unittest.skipUnless(NATIVE, "native proof boundary")
@@ -382,7 +382,7 @@ class ValidateIntegration(unittest.TestCase):
             if issue.get("file") == str(file)
         ]
         self.assertEqual(
-            issues, [(6, "unresolved-attribute"), (13, "no-matching-overload")], events
+            issues, [(6, "missing-attribute"), (13, "no-matching-overload")], events
         )
 
 

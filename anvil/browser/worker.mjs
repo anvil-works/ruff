@@ -2519,11 +2519,11 @@ function request(method, params) {
                 if (selected && originalRange(path, selected)) items.push({ ...diagnostic, range: selected, source: 'anvil', severity: 2 });
             }
         }
-        if (isServer && !Object.keys(configuration.options.rules ?? {}).some(rule => ['all', 'unresolved-import'].includes(rule))) {
+        if (isServer && !Object.keys(configuration.options.rules ?? {}).some(rule => ['all', 'import-not-found', 'unresolved-import'].includes(rule))) {
             const appPackages = new Set(['anvil', ...Object.values(appConfigs).map(config => config.package_name ?? 'main_app_package')]);
             const imports = importsFor(sourceText(params.textDocument.uri));
             for (const item of items) {
-                if (item.code !== 'unresolved-import') continue;
+                if (item.code !== 'import-not-found') continue;
                 const imported = imports.find(imported => imported.positions.some(position =>
                     position.line === item.range.start.line && position.character === item.range.start.character));
                 if (!imported?.module || imported.relative || imported.stdlib || appPackages.has(imported.module.split('.')[0])) continue;

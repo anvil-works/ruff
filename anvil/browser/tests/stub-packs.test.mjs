@@ -367,8 +367,8 @@ test('removing server library requirements reports unavailable imports without f
         } finally { session.dispose(); }
     });
     for (const index of [0, 2]) {
-        assert(!result[index].some(item => item.code === 'unresolved-attribute'), JSON.stringify({ index, diagnostics: result[index] }));
-        assert.equal(result[index].filter(item => item.code === 'unresolved-import' && item.severity === 3).length, 2, JSON.stringify(result[index]));
+        assert(!result[index].some(item => item.code === 'missing-attribute' || item.code === 'missing-union-attribute'), JSON.stringify({ index, diagnostics: result[index] }));
+        assert.equal(result[index].filter(item => item.code === 'import-not-found' && item.severity === 3).length, 2, JSON.stringify(result[index]));
     }
     for (const index of [1, 3]) assert.deepEqual(result[index], []);
 }));

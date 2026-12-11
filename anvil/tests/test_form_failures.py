@@ -59,7 +59,7 @@ class FormPreparationFailures(ValidateIntegration):
             events,
         )
         self.assertFalse(
-            any(issue.get("rule") == "unresolved-import" for issue in issues), events
+            any(issue.get("rule") == "import-not-found" for issue in issues), events
         )
 
         # File targeting remains local even though all designer modules are

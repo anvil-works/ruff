@@ -173,7 +173,7 @@ class InstalledRelease(unittest.TestCase):
                     [
                         ("not-subscriptable", 4),
                         ("invalid-argument-type", 6),
-                        ("unresolved-attribute", 8),
+                        ("missing-union-attribute", 8),
                     ],
                 )
 

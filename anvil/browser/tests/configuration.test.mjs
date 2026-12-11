@@ -25,11 +25,11 @@ test('server diagnostics follow runtime version changes without changing the Sku
             return { before, after, skulpt, again, removedStdlib };
         } finally { session.dispose(); }
     });
-    assert(result.before.some(item => item.code === 'unresolved-import'));
+    assert(result.before.some(item => item.code === 'import-not-found'));
     assert.deepEqual(result.after, []);
     assert.deepEqual(result.again, []);
     assert(result.skulpt.some(item => item.code === 'reportAnvilUnsupportedSkulptImport'));
-    assert.equal(result.removedStdlib.filter(item => item.code === 'unresolved-import' && item.severity === 1).length, 2);
+    assert.equal(result.removedStdlib.filter(item => item.code === 'import-not-found' && item.severity === 1).length, 2);
 }));
 
 test('missing external server typing is informational while app and stdlib imports remain errors', () => withBrowser(async page => {
@@ -45,7 +45,7 @@ test('missing external server typing is informational while app and stdlib impor
         const diagnostics = async () => (await session.query('textDocument/diagnostic', { textDocument: { uri: server } })).result.items;
         try {
             const defaults = await diagnostics();
-            await session.updateFiles({ '/app/ty.toml': '[rules]\nunresolved-import = "error"\n' });
+            await session.updateFiles({ '/app/ty.toml': '[rules]\nimport-not-found = "error"\n' });
             const strict = await diagnostics();
             await session.updateFiles({ '/app/ty.toml': '[analysis]\nallowed-unresolved-imports = ["requests.**", "PIL.**", "arrow.**"]\n' });
             return { defaults, strict, allowed: await diagnostics() };

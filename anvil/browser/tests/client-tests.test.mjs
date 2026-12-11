@@ -80,15 +80,15 @@ test('client tests complete and navigate through client modules, Forms and depen
     assert(result.updated.items.some(item => item.label === 'updated'));
     assert(!result.updated.items.some(item => item.label === 'ready'));
     assert(
-        result.bareHelperDiagnostics.items.some(item => item.code === 'unresolved-import'),
+        result.bareHelperDiagnostics.items.some(item => item.code === 'import-not-found'),
         `bare sibling test helper imports must not resolve: ${JSON.stringify(result.bareHelperDiagnostics)}`,
     );
     assert(
-        result.qualifiedHelperDiagnostics.items.some(item => item.code === 'unresolved-import'),
+        result.qualifiedHelperDiagnostics.items.some(item => item.code === 'import-not-found'),
         `client_tests package helper imports must not resolve in standalone skulpt-pytest mode: ${JSON.stringify(result.qualifiedHelperDiagnostics)}`,
     );
     assert(
-        result.serverImportDiagnostics.items.some(item => item.code === 'unresolved-import'),
+        result.serverImportDiagnostics.items.some(item => item.code === 'import-not-found'),
         `client tests must not resolve server-only modules: ${JSON.stringify(result.serverImportDiagnostics)}`,
     );
     assert(result.special.some(location => location.uri === 'file:///client-tests/tests/client_tests/test%20%231%25.py'));

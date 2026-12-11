@@ -220,7 +220,7 @@ choice = anvil.server.call("get_device_or_profiles")
         } finally { session.dispose(); }
     });
     assert.deepEqual(result.before.filter(item => item.code === 'type-assertion-failure'), []);
-    assert(result.before.some(item => item.code === 'unresolved-import' && item.message.includes('.Schema')));
+    assert(result.before.some(item => item.code === 'import-not-found' && item.message.includes('.Schema')));
     assert(result.before.some(item => item.code === 'invalid-argument-type' && item.message.includes('bad')));
     assert(result.before.some(item => item.message.includes('read-only') && item.message.includes('unlisted')));
     assert.deepEqual(result.choice, ['file:///app/client_code/Shared.py', result.schemaUri]);

@@ -73,8 +73,8 @@ test('portable optional metadata preserves configured Users rows in client and s
         assert(field.includes('upper'), `${environment}: missing string field members`);
         assert(keys.includes('nickname'), `${environment}: missing configured keys`);
         assert.deepEqual(diagnostics.map(item => [item.code, item.range.start.line]), [
-            ['invalid-argument-type', 3], ['unresolved-attribute', 4],
-            ['not-subscriptable', 6], ['unresolved-attribute', 8],
+            ['invalid-argument-type', 3], ['missing-attribute', 4],
+            ['not-subscriptable', 6], ['missing-union-attribute', 8],
         ], environment);
     }
     assert(results.changed.includes('real'));

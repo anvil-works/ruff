@@ -72,7 +72,7 @@ class ColumnNames(unittest.TestCase):
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         self.assertEqual(
             [issue["rule"] for issue in events[-1]["data"].get("issues", [])],
-            ["unresolved-attribute"],
+            ["missing-attribute"],
             events,
         )
 

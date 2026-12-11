@@ -40,13 +40,13 @@ class RuntimeVersions(unittest.TestCase):
                 if not valid:
                     self.assertEqual(
                         [i["rule"] for i in events[-1]["data"]["issues"]],
-                        ["unresolved-attribute"],
+                        ["missing-attribute"],
                     )
         result, events = self.validate(client)
         self.assertEqual(result.returncode, 1, events)
         self.assertEqual(
             [i["rule"] for i in events[-1]["data"]["issues"]],
-            ["unresolved-attribute"],
+            ["missing-attribute"],
         )
 
     def test_custom_image_uses_explicit_version_and_rejects_missing_version(self):

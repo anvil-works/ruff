@@ -228,7 +228,7 @@ class ValidateParity(unittest.TestCase):
         self.compare(server, None, "error", 0)
         server.write_text(server.read_text() + "history.go(-1)\n")
         self.compare(
-            server, ("reportAttributeAccessIssue", "unresolved-attribute"), "error", 1
+            server, ("reportAttributeAccessIssue", "missing-attribute"), "error", 1
         )
 
     def test_custom_exception_registration_and_client_startup_data_are_available(self):
@@ -262,7 +262,7 @@ class ValidateParity(unittest.TestCase):
             "import anvil.server\nvalue = anvil.server.startup_data\n",
         )
         self.compare(
-            server, ("reportAttributeAccessIssue", "unresolved-attribute"), "error", 1
+            server, ("reportAttributeAccessIssue", "missing-attribute"), "error", 1
         )
 
     def test_app_responder_is_available_only_on_server(self):
@@ -284,7 +284,7 @@ class ValidateParity(unittest.TestCase):
             "import anvil.server\nresponse = anvil.server.AppResponder()\n",
         )
         self.compare(
-            client, ("reportAttributeAccessIssue", "unresolved-attribute"), "error", 1
+            client, ("reportAttributeAccessIssue", "missing-attribute"), "error", 1
         )
 
     def test_anonymous_template_components_preserve_named_children_and_events(self):
@@ -478,7 +478,7 @@ class ValidateParity(unittest.TestCase):
             "    def configure(self) -> None:\n        self.submit.text = 'Ready'\n",
         )
         self.compare(
-            file, ("reportAttributeAccessIssue", "unresolved-attribute"), "error", 1
+            file, ("reportAttributeAccessIssue", "missing-attribute"), "error", 1
         )
 
     def test_named_plain_html_fragments_are_htmlcomponents(self):
@@ -537,7 +537,7 @@ class ValidateParity(unittest.TestCase):
             "from ._anvil_designer import PageTemplate\nclass Page(PageTemplate):\n"
             '    def configure(self) -> None:\n        self.dom_nodes["missing"]\n',
         )
-        self.compare(file, ("reportGeneralTypeIssues", "invalid-key"), "error", 1)
+        self.compare(file, ("reportGeneralTypeIssues", "invalid-typed-dict-key"), "error", 1)
 
     def test_html_dom_nodes_propagate_element_property_types(self):
         self.write(
@@ -687,7 +687,7 @@ class ValidateParity(unittest.TestCase):
             with self.subTest(form=name):
                 self.compare(
                     self.app / f"client_code/{name}/__init__.py",
-                    ("reportAttributeAccessIssue", "unresolved-attribute"),
+                    ("reportAttributeAccessIssue", "missing-attribute"),
                     "error",
                     3,
                 )
@@ -734,7 +734,7 @@ class ValidateParity(unittest.TestCase):
             "from ._anvil_designer import PageTemplate\nclass Page(PageTemplate):\n    pass\n"
             "Page()\n",
         )
-        self.compare(file, ("reportAbstractUsage", "call-non-callable"), "error", 1)
+        self.compare(file, ("reportAbstractUsage", "abstract-class-instantiation"), "error", 1)
 
     def test_html_component_event_bindings_resolve_handlers(self):
         self.write(
@@ -838,7 +838,7 @@ class ValidateParity(unittest.TestCase):
         )
         self.compare(
             file,
-            ("reportIncompatibleMethodOverride", "invalid-method-override"),
+            ("reportIncompatibleMethodOverride", "incompatible-method-override"),
             "error",
             (1, 0),
             difference="Untyped custom-event declarations permit ordinary sender/event_args callback methods; the baseline's strict generated method rejects them.",
@@ -917,7 +917,7 @@ class ValidateParity(unittest.TestCase):
             "client_code/Page/__init__.py",
             "from ._anvil_designer import PageTemplate\nclass Page(PageTemplate):\n    pass\nPage()\n",
         )
-        self.compare(file, ("reportAbstractUsage", "call-non-callable"), "error", 1)
+        self.compare(file, ("reportAbstractUsage", "abstract-class-instantiation"), "error", 1)
         file.write_text(
             file.read_text().replace(
                 "    pass", "    def layout_show(self, **event_args):\n        pass"
@@ -941,7 +941,7 @@ class ValidateParity(unittest.TestCase):
             "client_code/Page/__init__.py",
             "from ._anvil_designer import PageTemplate\nclass Page(PageTemplate):\n    pass\nPage()\n",
         )
-        self.compare(file, ("reportAbstractUsage", "call-non-callable"), "error", 1)
+        self.compare(file, ("reportAbstractUsage", "abstract-class-instantiation"), "error", 1)
         file.write_text(
             file.read_text().replace(
                 "    pass", "    def form_show(self, **event_args):\n        pass"
@@ -1561,13 +1561,13 @@ class ValidateParity(unittest.TestCase):
     def test_missing_import_diagnostic_configuration_and_inline_suppression(self):
         config = self.write("pyrightconfig.json", '{"reportMissingImports": false}')
         file = self.write("server_code/Imports.py", "import no_such_anvil_dependency\n")
-        self.compare(file, ("reportMissingImports", "unresolved-import"), "error", 0)
+        self.compare(file, ("reportMissingImports", "import-not-found"), "error", 0)
         config.write_text('{"reportMissingImports": "warning"}')
-        self.compare(file, ("reportMissingImports", "unresolved-import"), "warning", 1)
+        self.compare(file, ("reportMissingImports", "import-not-found"), "warning", 1)
         file.write_text(
             file.read_text().rstrip() + "  # pyright: ignore[reportMissingImports]\n"
         )
-        self.compare(file, ("reportMissingImports", "unresolved-import"), "warning", 0)
+        self.compare(file, ("reportMissingImports", "import-not-found"), "warning", 0)
 
     def test_jsonc_configuration_inheritance_resolves_relative_paths_and_child_overrides(
         self,
@@ -1633,7 +1633,7 @@ class ValidateParity(unittest.TestCase):
             "server_code/Configured.py",
             "def number(text: str) -> int:\n    return text\nnumber(42)\n",
         )
-        self.compare(file, ("reportReturnType", "invalid-return-type"), "warning", 1)
+        self.compare(file, ("reportReturnType", "invalid-explicit-return"), "warning", 1)
 
     def test_off_mode_preserves_runtime_import_checks_and_explicit_rule_overrides(self):
         config = self.write("pyrightconfig.json", '{"typeCheckingMode": "off"}')
@@ -1771,7 +1771,7 @@ class ValidateParity(unittest.TestCase):
         self.compare(file, "reportAttributeAccessIssue", "error", 0)
         config.write_text('{"reportAttributeAccessIssue": "warning"}')
         self.compare(
-            file, ("reportAttributeAccessIssue", "unresolved-attribute"), "warning", 1
+            file, ("reportAttributeAccessIssue", "missing-attribute"), "warning", 1
         )
         file.write_text(
             source.replace(
@@ -1955,15 +1955,15 @@ class ValidateParity(unittest.TestCase):
             '{"reportCallIssue": "none", "reportAbstractUsage": "error"}',
         )
         self.compare(plain, "reportCallIssue", "error", 0)
-        self.compare(abstract, ("reportAbstractUsage", "call-non-callable"), "error", 1)
+        self.compare(abstract, ("reportAbstractUsage", "abstract-class-instantiation"), "error", 1)
         config.write_text(
             '{"reportCallIssue": "warning", "reportAbstractUsage": "none"}'
         )
-        self.compare(plain, ("reportCallIssue", "call-non-callable"), "warning", 1)
+        self.compare(plain, ("reportCallIssue", "not-callable"), "warning", 1)
         self.compare(abstract, "reportAbstractUsage", "error", 0)
         config.write_text('{"typeCheckingMode": "off", "reportAbstractUsage": "error"}')
         self.compare(plain, "reportCallIssue", "error", 0)
-        self.compare(abstract, ("reportAbstractUsage", "call-non-callable"), "error", 1)
+        self.compare(abstract, ("reportAbstractUsage", "abstract-class-instantiation"), "error", 1)
 
     def test_python_user_site_resolves_library_types_and_respects_disable_flag(self):
         userbase = self.app / "user-base"
@@ -1994,7 +1994,7 @@ class ValidateParity(unittest.TestCase):
             file.write_text("from __anvil_ty_user_library import title\n")
             with patch.dict(os.environ, {"PYTHONNOUSERSITE": "1"}):
                 self.compare(
-                    file, ("reportMissingImports", "unresolved-import"), "error", 1
+                    file, ("reportMissingImports", "import-not-found"), "error", 1
                 )
                 self.evidence[-1]["environment"] = {
                     "PYTHONUSERBASE": "<app>/user-base",
@@ -2007,7 +2007,7 @@ class ValidateParity(unittest.TestCase):
             self.write("envs/isolated/lib/python3.10/site-packages/marker", "")
             self.write("pyrightconfig.json", '{"venvPath": "envs", "venv": "isolated"}')
             self.compare(
-                file, ("reportMissingImports", "unresolved-import"), "error", 1
+                file, ("reportMissingImports", "import-not-found"), "error", 1
             )
             self.evidence[-1]["environment"] = {"PYTHONUSERBASE": "<app>/user-base"}
 
@@ -2075,7 +2075,7 @@ class ValidateParity(unittest.TestCase):
                 )
                 self.compare(
                     file,
-                    ("reportMissingModuleSource", "unresolved-import"),
+                    ("reportMissingModuleSource", "import-not-found"),
                     "warning",
                     (1, 0),
                     difference="Pyright warns when a project stub has no runtime source. ty accepts the stub; runtime availability warnings are outside the migration contract.",
@@ -2098,12 +2098,12 @@ class ValidateParity(unittest.TestCase):
             (
                 "def show(value: str | None) -> None:\n    print(value.upper())\n",
                 "reportOptionalMemberAccess",
-                "unresolved-attribute",
+                "missing-union-attribute",
             ),
             (
                 "from typing import Callable\ndef show(value: Callable[[], str] | None) -> None:\n    print(value())\n",
                 "reportOptionalCall",
-                "call-non-callable",
+                "not-callable",
             ),
             (
                 "def show(value: list[str] | None) -> None:\n    print(value[0])\n",
@@ -2248,7 +2248,7 @@ class ValidateParity(unittest.TestCase):
         config.write_text('{"reportIncompatibleMethodOverride": "warning"}')
         self.compare(
             file,
-            ("reportIncompatibleMethodOverride", "invalid-method-override"),
+            ("reportIncompatibleMethodOverride", "incompatible-method-override"),
             "warning",
             1,
         )
@@ -2257,7 +2257,7 @@ class ValidateParity(unittest.TestCase):
         )
         self.compare(
             file,
-            ("reportIncompatibleMethodOverride", "invalid-method-override"),
+            ("reportIncompatibleMethodOverride", "incompatible-method-override"),
             "error",
             1,
         )
@@ -2275,13 +2275,13 @@ class ValidateParity(unittest.TestCase):
                 "class Thing:\n    pass\ndef show(value: Thing | None) -> None:\n    print(value.missing)\n",
                 "reportOptionalMemberAccess",
                 "reportAttributeAccessIssue",
-                "unresolved-attribute",
+                "missing-attribute",
             ),
             (
                 "from typing import Callable\ndef show(value: Callable[[], str] | int | None) -> None:\n    print(value())\n",
                 "reportOptionalCall",
                 "reportCallIssue",
-                "call-non-callable",
+                "not-callable",
             ),
             (
                 "def show(value: list[str] | int | None) -> None:\n    print(value[0])\n",
@@ -2302,7 +2302,7 @@ class ValidateParity(unittest.TestCase):
                 self.write("pyrightconfig.json", json.dumps({optional_rule: "none"}))
                 counts = (
                     (1, 2)
-                    if native_rule in {"call-non-callable", "not-subscriptable"}
+                    if native_rule in {"not-callable", "not-subscriptable"}
                     else (1, 1)
                 )
                 self.compare(

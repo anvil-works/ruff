@@ -341,7 +341,7 @@ test('Designer handler inference preserves aliases, original ranges, author anno
         range: { start: { line: 3, character: sender }, end: { line: 3, character: sender + 6 } } }]);
     assert.deepEqual(result.prepared.range, { start: { line: 3, character: result.source.split('\n')[3].indexOf('sender;') },
         end: { line: 3, character: result.source.split('\n')[3].indexOf('sender;') + 6 } });
-    const error = result.errors.find(item => item.code === 'unresolved-attribute');
+    const error = result.errors.find(item => item.code === 'missing-attribute');
     assert.equal(error.range.end.character, result.source.split('\n')[3].indexOf('copy.text') + 'copy.not_a_property'.length);
     assert.deepEqual(result.references.map(item => item.range.start.character).sort((a, b) => a - b),
         [sender, result.source.split('\n')[3].indexOf('sender;')]);
@@ -1339,7 +1339,7 @@ test('open_form infers returned Form types for literals, dependencies and instan
         } finally { session.dispose(); }
     });
     const codes = result.diagnostics.map(item => [item.range.start.line, item.code]);
-    assert.deepEqual(codes, [[5, 'unresolved-attribute'], [10, 'unresolved-attribute'], [16, 'no-matching-overload']], JSON.stringify(result.diagnostics));
+    assert.deepEqual(codes, [[5, 'missing-attribute'], [10, 'missing-attribute'], [16, 'no-matching-overload']], JSON.stringify(result.diagnostics));
     assert(result.completions.includes('custom_method') && result.completions.includes('label_1'), JSON.stringify(result.completions));
     assert.match(result.hover, /\bForm1\b/);
     assert(result.typeDef.some(target => target.uri === result.formUri), JSON.stringify(result.typeDef));

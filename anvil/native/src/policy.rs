@@ -32,17 +32,24 @@ const RULES: &[(&str, &str)] = &[
     ("invalid-assignment", "reportAssignmentType"),
     ("invalid-argument-type", "reportArgumentType"),
     ("invalid-parameter-default", "reportArgumentType"),
-    ("invalid-return-type", "reportReturnType"),
-    ("unresolved-import", "reportMissingImports"),
-    ("unresolved-attribute", "reportAttributeAccessIssue"),
+    ("invalid-explicit-return", "reportReturnType"),
+    ("invalid-implicit-return", "reportReturnType"),
+    (
+        "invalid-implicit-return-in-function-with-stub-body",
+        "reportReturnType",
+    ),
+    ("import-not-found", "reportMissingImports"),
+    ("missing-attribute", "reportAttributeAccessIssue"),
+    ("missing-union-attribute", "reportAttributeAccessIssue"),
     ("missing-argument", "reportCallIssue"),
     ("too-many-positional-arguments", "reportCallIssue"),
     ("unknown-argument", "reportCallIssue"),
-    ("call-non-callable", "reportCallIssue"),
+    ("not-callable", "reportCallIssue"),
+    ("abstract-class-instantiation", "reportAbstractUsage"),
     ("not-subscriptable", "reportIndexIssue"),
     ("not-iterable", "reportGeneralTypeIssues"),
     (
-        "invalid-method-override",
+        "incompatible-method-override",
         "reportIncompatibleMethodOverride",
     ),
     ("unresolved-reference", "reportUndefinedVariable"),
@@ -58,10 +65,7 @@ const CONTEXTUAL_RULES: &[(&str, &[&str])] = &[
         "invalid-assignment",
         &["reportAssignmentType", "reportAttributeAccessIssue"],
     ),
-    (
-        "call-non-callable",
-        &["reportCallIssue", "reportAbstractUsage"],
-    ),
+    ("not-callable", &["reportCallIssue", "reportAbstractUsage"]),
 ];
 
 pub(crate) fn baseline_rule(rule: &str) -> &str {
@@ -151,7 +155,7 @@ pub(crate) fn contextual_rules(
                     .range(expr.start()..=expr.end())
                     .flat_map(|(_, diagnostics)| diagnostics)
                 {
-                    if diagnostic.rule == "call-non-callable"
+                    if diagnostic.rule == "not-callable"
                         && expr.range().contains_range(diagnostic.range)
                         && self.expression_ranges[diagnostic.index]
                             .is_none_or(|previous| expr.range().len() <= previous.len())
