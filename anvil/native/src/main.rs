@@ -387,9 +387,7 @@ fn validate(app: &Path, files: &[PathBuf]) -> Result<Vec<Value>> {
             if entry.file_type().is_file() {
                 let relative = entry.path().strip_prefix(stubs.join(environment))?;
                 let mut text = fs::read_to_string(entry.path())?;
-                if relative == Path::new("anvil/__init__.pyi")
-                    && environment == "client"
-                {
+                if relative == Path::new("anvil/__init__.pyi") && environment == "client" {
                     let main_client_modules: std::collections::BTreeSet<String> = client
                         .iter()
                         .filter_map(|source| {
