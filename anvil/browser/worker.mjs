@@ -440,6 +440,20 @@ function environmentFor(uri) {
     return server;
 }
 
+function ordinaryServerRequirements() {
+    const serverSpec = appConfigs[root]?.runtime_options?.server_spec;
+    if (serverSpec?.base) {
+        // Current requirements file wins over the legacy root file, even when empty.
+        if (files.has(`${root}/server_code/requirements.txt`)) {
+            return files.get(`${root}/server_code/requirements.txt`) ?? '';
+        }
+        if (files.has(`${root}/anvil-server-requirements.txt`)) {
+            return files.get(`${root}/anvil-server-requirements.txt`) ?? '';
+        }
+    }
+    return serverSpec?.requirements ?? '';
+}
+
 // The ordered request queue owns the fetch and mount. Source updates stay
 // synchronous. A later query can retry a failed fetch.
 function availablePacks(server) {
@@ -449,7 +463,7 @@ function availablePacks(server) {
         return stubPacks.filter(pack => !pack.server || (includePytest && pack.id === 'pytest'));
     }
     const requirements = [...JSON.parse(files.get(`${root}/.anvil/server-requirements.json`) ?? '[]'),
-        appConfigs[root]?.runtime_options?.server_spec?.requirements ?? '',
+        ordinaryServerRequirements(),
         files.get(`${root}/.anvil/server-tests.json`) === 'true' ? files.get(`${root}/tests/server_tests/requirements.txt`) ?? '' : ''].join('\n');
     if (requirements !== packageRequirements) {
         const urls = JSON.parse(serverPackages(requirements, serverPackageMetadata));
