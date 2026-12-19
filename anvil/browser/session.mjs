@@ -3,6 +3,7 @@ import * as Comlink from './dist/comlink.mjs';
 /** Ordered browser access to ty. The worker owns the WASM workspace. */
 export class BrowserAnalysisSession {
     static supportsResourceMoves = true;
+    static supportsClientImportGraph = true;
     revision = 0;
     #worker;
     #remote;

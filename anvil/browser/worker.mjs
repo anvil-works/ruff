@@ -5,7 +5,7 @@ import { visitForm, components, formPropertyTarget, handlerAnnotations } from '.
 import { projectAnnotations } from './source-projection.mjs';
 import { renameResource, moveResource, renameComponent, componentAt, formClassAt, extendAnvilRename, rpcTarget, rpcTargets, rpcReferences, renameRpc, callableRegistrations } from './renames.mjs';
 import initialize, * as ty from './dist/wasm/ty_wasm.js';
-import initializeCompatibility, { Preparation, symbols, itemFacts, callFacts, literalOptions, renameNames, sourceImports, sourceUpdate, itemAssignments, dictionaryProbes, returnTypeDeclaration, rpcServerStub, rpcSignature, ClientRuntime, clientSyntaxDiagnostics, anvilDiagnostics, serverPackages, tyConfiguration, validRenameName as isPythonIdentifier } from './dist/compat/anvil_ty_compat.js';
+import initializeCompatibility, { Preparation, symbols, itemFacts, callFacts, literalOptions, renameNames, sourceImports, clientLoadScopes, sourceUpdate, itemAssignments, dictionaryProbes, returnTypeDeclaration, rpcServerStub, rpcSignature, ClientRuntime, clientSyntaxDiagnostics, anvilDiagnostics, serverPackages, tyConfiguration, validRenameName as isPythonIdentifier } from './dist/compat/anvil_ty_compat.js';
 
 let workspace;
 let preparation;
@@ -1910,6 +1910,164 @@ function renameContext() {
     };
 }
 
+// The type cache follows every possible input. Delivery only needs real client
+// sources, and a reference inside a function is a hint for a later import.
+function clientImportGraph({ entryPoints = [], followConstructors = false }) {
+    if (isServer) prepareApp(false);
+    const base = JSON.parse(preparedRootsJson)[0];
+    const names = new Map();
+    for (const [canonical, original] of origins) {
+        if (!canonical.startsWith(base + '/') || !canonical.endsWith('.py')) continue;
+        const name = canonical.slice(base.length + 1).replace(/(?:\/__init__)?\.py$/, '').replaceAll('/', '.');
+        // The runner creates the top-level app and dependency packages itself.
+        if (name.includes('.')) names.set(original, name);
+    }
+
+    const available = new Set(names.values());
+    const packages = new Set(Object.values(appConfigs).map(config => config.package_name ?? 'main_app_package'));
+    const forms = new Map(formCatalogue.map(form => [pathForUri(form.uri), form]));
+    const modules = {};
+    const moduleBodies = new Map();
+    const constructors = new Map();
+    const functions = new Map();
+    const key = (path, pos) => `${path}:${pos.line}:${pos.character}`;
+    for (const [path, name] of names) {
+        const eager = new Set();
+        const stdlib = new Set();
+        const deferred = new Set();
+        const body = { imports: eager, stdlib, forms: new Set() };
+        moduleBodies.set(name, body);
+        const parent = name.slice(0, name.lastIndexOf('.'));
+        if (available.has(parent)) eager.add(parent);
+        const form = forms.get(path);
+        if (form) visitForm(form.data, node => {
+            // Setting item_template imports the row Form even when the panel has no items.
+            if (['RepeatingPanel', 'anvil.RepeatingPanel'].includes(node.type)) {
+                const row = formPropertyTarget(node.properties?.item_template, form, formCatalogue, dependencyRoots);
+                const module = row && names.get(pathForUri(row.uri));
+                if (module && module !== name) eager.add(module);
+            }
+            // UI libraries can export a component from a plain client module.
+            const type = node.type?.replace(/^form:/, '');
+            const target = formPropertyTarget(type, form, formCatalogue, dependencyRoots);
+            const dependency = target ? names.get(pathForUri(target.uri)) : type;
+            if (available.has(dependency) && dependency !== name) {
+                eager.add(dependency);
+                body.forms.add(dependency);
+            }
+        });
+        const handle = handles.get(projections.get(path));
+        const source = workspace.sourceText(handle);
+        const scopes = JSON.parse(clientLoadScopes(source));
+        const before = (a, b) => a.line < b.line || a.line === b.line && a.character <= b.character;
+        if (followConstructors) {
+            body.handle = handle;
+            body.calls = [];
+            for (const fn of scopes.deferred) {
+                fn.handle = handle;
+                fn.module = name;
+                fn.stdlib = new Set();
+                fn.imports = new Set();
+                fn.forms = new Set();
+                fn.calls = [];
+                functions.set(key(path, fn.definition), fn);
+            }
+        }
+        if (followConstructors && form) {
+            const facts = sourceFacts(source);
+            const cls = facts.classes.find(cls => cls.owner === null && cls.name === formClasses.get(path));
+            const init = cls && facts.functions.find(fn => fn.owner === cls.id && fn.name === '__init__');
+            if (init) constructors.set(name, functions.get(key(path, init.range.start)));
+        }
+        const scopeAt = position => {
+            const inside = range => before(range.start, position) && before(position, range.end);
+            if (scopes.typeOnly.some(inside)) return;
+            return scopes.deferred.findLast(inside) ?? body;
+        };
+        const record = (target, scope) => {
+            if (!target || target === name) return;
+            scope.imports?.add(target);
+            if (scope !== body) deferred.add(target);
+        };
+        for (const imported of importsFor(source)) {
+            for (const position of imported.positions) {
+                const scope = scopeAt(position);
+                if (!scope) continue;
+                if (imported.stdlib && !imported.relative && !packages.has(imported.module.split('.')[0])) {
+                    scope.stdlib?.add(imported.module);
+                }
+                for (const target of definitionTargets(handle, position)) {
+                    if (target.uri.startsWith('file:')) record(names.get(pathForUri(target.uri)), scope);
+                }
+            }
+        }
+        for (const call of callsFor(source).arguments) {
+            const scope = scopeAt(call.position);
+            if (!scope) continue;
+            scope.calls?.push(call.position);
+            const arg = call.values.find(value => value.index === 0 || value.keyword === 'form');
+            if (!arg?.literal || arg.literal.value.includes(':') || apiFunction(handle, call.position) !== 'open_form') continue;
+            const form = formPropertyTarget(arg.literal.value, { root }, formCatalogue, dependencyRoots);
+            const target = form && names.get(pathForUri(form.uri));
+            if (target) {
+                record(target, scope);
+                scope.forms?.add(target);
+            }
+        }
+        modules[name] = { eager: [...eager].sort(), deferred: [...deferred].filter(dep => !eager.has(dep)).sort() };
+        if (stdlib.size) modules[name].stdlib = [...stdlib].sort();
+    }
+
+    const main = appConfigs[root];
+    const start = main.startup?.module ?? main.startup_form;
+    const startup = new Set(entryPoints.filter(name => available.has(name)));
+    if (start) startup.add(`${main.package_name ?? 'main_app_package'}.${start}`);
+    for (const app of Object.values(appConfigs)) {
+        if (app.client_init_module) startup.add(`${app.package_name ?? 'main_app_package'}.${app.client_init_module}`);
+    }
+    // Importing a module does not construct its Form. Only follow constructors
+    // for the landing Form, template components and literal open_form calls.
+    const pending = new Set();
+    const construct = name => {
+        const init = constructors.get(name);
+        if (init) pending.add(init);
+    };
+    for (const name of entryPoints) construct(name);
+    if (start && main.startup?.type !== 'module') construct(`${main.package_name ?? 'main_app_package'}.${start}`);
+    for (const name of startup) pending.add(moduleBodies.get(name));
+    for (const scope of pending) {
+        if (!scope) continue;
+        for (const name of scope.imports) {
+            startup.add(name);
+            pending.add(moduleBodies.get(name));
+        }
+        for (const name of scope.forms) construct(name);
+        for (const position of scope.calls ?? []) {
+            for (const target of definitionTargets(scope.handle, position)) {
+                if (!target.uri.startsWith('file:')) continue;
+                const path = pathForUri(target.uri);
+                const pos = target.range.start;
+                const projected = sourceMaps.get(projections.get(path))?.position(pos) ?? pos;
+                const fn = functions.get(key(path, projected));
+                if (fn) pending.add(fn);
+            }
+        }
+    }
+    // Keep imports caused by startup calls separate from ordinary module imports.
+    const startupImports = {};
+    for (const fn of pending) {
+        if (!fn?.module || !(fn.imports.size || fn.stdlib.size)) continue;
+        const imports = startupImports[fn.module] ??= { eager: [], stdlib: [] };
+        imports.eager.push(...fn.imports);
+        imports.stdlib.push(...fn.stdlib);
+    }
+    return { modules, startup: [...startup].sort(), startupImports };
+}
+
+function definitionTargets(handle, position) {
+    return locations(workspace.gotoDefinition(handle, new ty.Position(position.line + 1, position.character + 1)));
+}
+
 // Record whole-module import inputs for derived Anvil types. Ty resolves imports,
 // including aliases/re-exports and server overrides; no parallel Python resolver.
 function sourceInputs(paths, visit) {
@@ -1945,7 +2103,7 @@ function sourceInputs(paths, visit) {
                 if (isClientAnvilInit && !imported.relative && imported.module === formTypesModule) continue;
                 let resolved = false;
                 for (const position of imported.positions) {
-                    const targets = locations(workspace.gotoDefinition(handle, new ty.Position(position.line + 1, position.character + 1)));
+                    const targets = definitionTargets(handle, position);
                     resolved ||= targets.length > 0;
                     for (const target of targets) {
                         if (!target.uri.startsWith('file:')) continue;
@@ -2359,6 +2517,7 @@ function request(method, params) {
     }
     if (method === 'completionItem/resolve') return completionDocumentation(params);
     if (method === 'anvil/getItemMetadata') return itemMetadata(params.uri);
+    if (method === 'anvil/getClientImportGraph') return clientImportGraph(params);
     if (method === 'anvil/getAppMetadata') return params.uris.map(uri => ({ uri, ...itemMetadata(uri) }));
     if (method === 'anvil/getBackgroundTasks') return registrations().tasks;
     if (method === 'anvil/renameResource') return renameResource(params, renameContext());

@@ -176,3 +176,62 @@ impl<'ast> Visitor<'ast> for MoveImports<'_> {
 
     fn visit_expr(&mut self, _expression: &'ast Expr) {}
 }
+
+/// Positions for the on-demand client graph only. A function's decorators and
+/// defaults run at definition time, so defer just its body.
+#[wasm_bindgen(js_name = clientLoadScopes)]
+pub fn client_load_scopes(source: &str) -> String {
+    let parsed = parse_unchecked_source(source, PySourceType::Python);
+    let mut scopes = LoadScopes {
+        positions: Positions::new(source),
+        deferred: Vec::new(),
+        type_only: Vec::new(),
+    };
+    scopes.visit_body(&parsed.syntax().body);
+    json!({"deferred": scopes.deferred, "typeOnly": scopes.type_only}).to_string()
+}
+
+struct LoadScopes<'a> {
+    positions: Positions<'a>,
+    deferred: Vec<Value>,
+    type_only: Vec<Value>,
+}
+
+impl LoadScopes<'_> {
+    fn body_range(&self, body: &[Stmt]) -> Option<Value> {
+        Some(json!({
+            "start": self.positions.at(body.first()?.start()),
+            "end": self.positions.at(body.last()?.end()),
+        }))
+    }
+}
+
+impl<'ast> Visitor<'ast> for LoadScopes<'_> {
+    fn visit_stmt(&mut self, statement: &'ast Stmt) {
+        match statement {
+            Stmt::FunctionDef(function) => {
+                if let Some(mut range) = self.body_range(&function.body) {
+                    range["definition"] = self.positions.at(function.name.start());
+                    self.deferred.push(range);
+                }
+            }
+            Stmt::If(branch) => {
+                let type_checking = match branch.test.as_ref() {
+                    Expr::Name(name) => name.id == "TYPE_CHECKING",
+                    Expr::Attribute(attr) => {
+                        attr.attr.as_str() == "TYPE_CHECKING"
+                            && matches!(attr.value.as_ref(), Expr::Name(name) if name.id == "typing")
+                    }
+                    _ => false,
+                };
+                if type_checking && let Some(range) = self.body_range(&branch.body) {
+                    self.type_only.push(range);
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, statement);
+    }
+
+    fn visit_expr(&mut self, _expression: &'ast Expr) {}
+}

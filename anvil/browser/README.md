@@ -419,6 +419,32 @@ return no edit actions. There is no fix-all or safety classification.
 applying their insertion edits. The IDE owns the opt-in display preference.
 These requests use upstream WASM APIs; no engine changes are required.
 
+The experimental `anvil/getClientImportGraph` request accepts an optional
+`entryPoints` array of fully qualified client module names, for example
+`{ entryPoints: ['Main.Home'] }` when the caller knows the landing Form.
+The result maps each module name in `modules` to its `eager` and `deferred`
+dependencies. An optional `stdlib` list names absolute standard library imports
+at module scope. The runtime resolves these against its own Skulpt sources.
+The `startup` array follows eager dependencies from the configured
+startup module or Form, client initialisers and supplied entry points.
+The worker resolves imports, literal `open_form` calls and Form template
+components. It classifies references inside function bodies as deferred.
+
+With `followConstructors: true`, the startup prediction also follows calls
+that ty resolves at module scope and in Form constructors, including calls
+on designer components. Registering a callback alone does not count as
+calling it. `startupImports` records the extra client and standard library
+imports by the module containing the called function. The per-module
+dependency lists stay unchanged. The walk includes
+all branches of a reached function, even when the landing page only uses
+one branch. Dynamic Form names can still be missing. Use predictions
+for prefetching and keep all modules available on demand.
+
+For predictable loading, import a component that a page always displays
+in that page's module. Keep a component used only after a click inside
+the handler that needs it. A shared helper that imports every page's
+components before selecting one will load them all on its first call.
+
 ## Anvil API declarations
 
 `BrowserAnalysisSession` accepts an optional `apiStubsUrl`. The worker fetches
