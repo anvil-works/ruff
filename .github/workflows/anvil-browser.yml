@@ -2,7 +2,7 @@ name: Build Anvil browser analysis package
 
 on:
   push:
-    branches: [anvil]
+    branches: [anvil, stu-dev/ty/client-loading-dev]
     paths:
       [
         anvil/**,
