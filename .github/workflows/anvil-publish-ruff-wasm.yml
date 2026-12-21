@@ -111,6 +111,7 @@ jobs:
   publish:
     name: Publish to npm
     needs: build
+    if: github.repository == 'anvil-works/ruff'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
