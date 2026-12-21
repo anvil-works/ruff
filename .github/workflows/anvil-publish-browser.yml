@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: none
 
 concurrency:
   group: anvil-publish-browser-${{ github.ref }}
@@ -15,6 +16,7 @@ concurrency:
 jobs:
   publish:
     name: Verify browser artifact and publish to npm
+    if: github.repository == 'anvil-works/ruff'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
