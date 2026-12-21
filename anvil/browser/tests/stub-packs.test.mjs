@@ -142,6 +142,48 @@ test('server pandas provides DataFrame and Series types with NumPy dependencies 
     assert.equal(packs.filter(url => url.includes('/pandas-')).length, 1);
 }));
 
+test('server typing snapshots read requirements files with current-over-legacy precedence and ignore managed runtimes', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const uri = 'file:///app/server_code/main.py';
+        const source = 'import numpy as np\nnp.array([1, 2]).resh';
+        const params = { textDocument: { uri }, position: { line: 1, character: 21 } };
+        const hasReshape = async session =>
+            (await session.query('textDocument/completion', params)).result.items.some(item => item.label === 'reshape');
+        const config = { package_name: 'Main', runtime_options: { server_spec: { base: 'python314' } } };
+        const session = new BrowserAnalysisSession({ workerUrl: '/worker.mjs', rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': JSON.stringify(config),
+            '/app/client_code/__init__.py': '',
+            '/app/server_code/main.py': source,
+            '/app/server_code/requirements.txt': 'numpy==2.5.4\n',
+            '/app/anvil-server-requirements.txt': 'numpy<2\n',
+        } });
+        try {
+            const fromCurrent = await hasReshape(session);
+            // An empty current file wins over the legacy root file.
+            await session.updateFiles({
+                '/app/server_code/requirements.txt': '',
+                '/app/anvil-server-requirements.txt': 'numpy==2.5.4\n',
+            });
+            const emptyCurrentWins = await hasReshape(session);
+            // Deleting the current file falls back to the legacy root file.
+            await session.updateFiles({ '/app/server_code/requirements.txt': null });
+            const fromLegacy = await hasReshape(session);
+            // Managed runtimes (no server_spec.base) do not activate parked requirements files.
+            await session.updateFiles({
+                '/app/anvil.yaml': JSON.stringify({ package_name: 'Main', runtime_options: { server_version: 'python3-full' } }),
+                '/app/server_code/requirements.txt': 'numpy==2.5.4\n',
+            });
+            const onManagedRuntime = await hasReshape(session);
+            return { fromCurrent, emptyCurrentWins, fromLegacy, onManagedRuntime };
+        } finally { session.dispose(); }
+    });
+    assert.equal(result.fromCurrent, true);
+    assert.equal(result.emptyCurrentWins, false);
+    assert.equal(result.fromLegacy, true);
+    assert.equal(result.onManagedRuntime, false);
+}));
+
 test('server typing snapshots respect constraints and leave unresolved requirements gradual', () => withBrowser(async page => {
     const result = await page.evaluate(async () => {
         const { BrowserAnalysisSession } = await import('/session.mjs');

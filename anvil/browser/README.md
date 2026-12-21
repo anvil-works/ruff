@@ -40,8 +40,11 @@ Plotly source requests also load it. The worker retains it across app updates.
 A failed implicit fetch leaves client queries usable with the available types.
 Later queries can retry a failed download.
 
-Server NumPy and pandas use the same loader. `runtime_options.server_spec.requirements`
-selects declarations for NumPy 2.5.4 and pandas 3.1.0. Unversioned requirements
+Server NumPy and pandas use the same loader. On custom server environments
+(`runtime_options.server_spec.base` set), `server_code/requirements.txt` (or
+legacy `anvil-server-requirements.txt` when absent, falling back to
+`runtime_options.server_spec.requirements`) selects declarations for NumPy
+2.5.4 and pandas 3.1.0. Unversioned requirements
 choose the newest available version; ranges choose the newest version they admit.
 An exact runtime pin can also use a different patch on the same minor line, or
 the newest older minor within the same stable major. Exact declaration matches
