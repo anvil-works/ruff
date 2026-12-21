@@ -435,7 +435,11 @@ that ty resolves at module scope and in Form constructors, including calls
 on designer components. Registering a callback alone does not count as
 calling it. `startupImports` records the extra client and standard library
 imports by the module containing the called function. The per-module
-dependency lists stay unchanged. The walk includes
+dependency lists stay unchanged. `startupComponents` reports DatePickers
+on constructed Forms (with their field names) and calls to Anvil's
+DatePicker constructor (with one-based line numbers). The IDE can use
+these to suggest fetching datetime. Importing a Form alone does not
+count as constructing its template. The walk includes
 all branches of a reached function, even when the landing page only uses
 one branch. Dynamic Form names can still be missing. Use predictions
 for prefetching and keep all modules available on demand.

@@ -681,7 +681,7 @@ function apiFunction(handle, position) {
         const name = selectedName(target);
         if (eventMethods.includes(name) && path.startsWith(`${root}/.anvil/analysis/`) && path.endsWith('/_anvil_designer.pyi')) return name;
         if (!path.startsWith(root + '/.anvil/types/')) continue;
-        const module = eventMethods.includes(name) ? '__init__' : { get_secret: 'secrets', encrypt_with_key: 'secrets', decrypt_with_key: 'secrets', open_form: '__init__', render_form: 'pdf', load_form: 'server', FormResponse: 'server', portable_class: 'server', handle: '__init__', http_endpoint: 'server', route: 'server', handle_message: 'email', background_task: 'server', callable: 'server', call: 'server', call_s: 'server', launch_background_task: 'server' }[name];
+        const module = eventMethods.includes(name) ? '__init__' : { get_secret: 'secrets', encrypt_with_key: 'secrets', decrypt_with_key: 'secrets', open_form: '__init__', DatePicker: '__init__', render_form: 'pdf', load_form: 'server', FormResponse: 'server', portable_class: 'server', handle: '__init__', http_endpoint: 'server', route: 'server', handle_message: 'email', background_task: 'server', callable: 'server', call: 'server', call_s: 'server', launch_background_task: 'server' }[name];
         if (module && path === `${root}/.anvil/types/${isServer ? 'server' : 'client'}/anvil/${module}.pyi`) return name;
     }
 }
@@ -1935,12 +1935,13 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
         const eager = new Set();
         const stdlib = new Set();
         const deferred = new Set();
-        const body = { imports: eager, stdlib, forms: new Set() };
+        const body = { module: name, imports: eager, stdlib, forms: new Set(), datePickers: [] };
         moduleBodies.set(name, body);
         const parent = name.slice(0, name.lastIndexOf('.'));
         if (available.has(parent)) eager.add(parent);
         const form = forms.get(path);
         if (form) visitForm(form.data, node => {
+            if (['DatePicker', 'anvil.DatePicker'].includes(node.type)) body.datePickers.push(node.name);
             // Setting item_template imports the row Form even when the panel has no items.
             if (['RepeatingPanel', 'anvil.RepeatingPanel'].includes(node.type)) {
                 const row = formPropertyTarget(node.properties?.item_template, form, formCatalogue, dependencyRoots);
@@ -2028,7 +2029,14 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
     // Importing a module does not construct its Form. Only follow constructors
     // for the landing Form, template components and literal open_form calls.
     const pending = new Set();
+    const startupComponents = [];
+    const constructed = new Set();
     const construct = name => {
+        if (constructed.has(name)) return;
+        constructed.add(name);
+        for (const field of moduleBodies.get(name)?.datePickers ?? []) {
+            startupComponents.push({ module: name, component: 'anvil.DatePicker', field });
+        }
         const init = constructors.get(name);
         if (init) pending.add(init);
     };
@@ -2043,6 +2051,10 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
         }
         for (const name of scope.forms) construct(name);
         for (const position of scope.calls ?? []) {
+            if (apiFunction(scope.handle, position) === 'DatePicker') {
+                startupComponents.push({ module: scope.module, component: 'anvil.DatePicker', line: position.line + 1 });
+                continue;
+            }
             for (const target of definitionTargets(scope.handle, position)) {
                 if (!target.uri.startsWith('file:')) continue;
                 const path = pathForUri(target.uri);
@@ -2056,12 +2068,12 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
     // Keep imports caused by startup calls separate from ordinary module imports.
     const startupImports = {};
     for (const fn of pending) {
-        if (!fn?.module || !(fn.imports.size || fn.stdlib.size)) continue;
+        if (!fn?.definition || !(fn.imports.size || fn.stdlib.size)) continue;
         const imports = startupImports[fn.module] ??= { eager: [], stdlib: [] };
         imports.eager.push(...fn.imports);
         imports.stdlib.push(...fn.stdlib);
     }
-    return { modules, startup: [...startup].sort(), startupImports };
+    return { modules, startup: [...startup].sort(), startupImports, startupComponents };
 }
 
 function definitionTargets(handle, position) {

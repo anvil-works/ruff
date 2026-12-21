@@ -178,3 +178,35 @@ test('startup tracing follows helpers called at module scope but skips registere
         'Main.actions': { eager: ['Main.shortcuts'], stdlib: ['math'] },
     });
 }));
+
+test('startup DatePickers come from constructed Forms and calls resolved to Anvil', () => withBrowser(async page => {
+    const result = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const session = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Main\nstartup_form: Home',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/Home.py': [
+                'from anvil import DatePicker as Calendar',
+                'from . import Other',
+                'class DatePicker: pass',
+                'class Home:',
+                '    def __init__(self):',
+                '        self.start = Calendar()',
+                '        self.local = DatePicker()',
+                '    def click(self):',
+                '        self.end = Calendar()',
+            ].join('\n'),
+            '/app/client_code/Home.yaml': 'class_name: Home\ncontainer: {type: ColumnPanel}\ncomponents: [{type: DatePicker, name: deadline}]',
+            '/app/client_code/Other.py': 'class Other: pass',
+            '/app/client_code/Other.yaml': 'class_name: Other\ncontainer: {type: ColumnPanel}\ncomponents: [{type: DatePicker, name: later}]',
+        } });
+        try {
+            return (await session.query('anvil/getClientImportGraph', { followConstructors: true })).result;
+        } finally { session.dispose(); }
+    });
+    assert(result.startup.includes('Main.Other'));
+    assert.deepEqual(result.startupComponents, [
+        { module: 'Main.Home', component: 'anvil.DatePicker', field: 'deadline' },
+        { module: 'Main.Home', component: 'anvil.DatePicker', line: 6 },
+    ]);
+}));
