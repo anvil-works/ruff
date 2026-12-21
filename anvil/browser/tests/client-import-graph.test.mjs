@@ -210,3 +210,43 @@ test('startup DatePickers come from constructed Forms and calls resolved to Anvi
         { module: 'Main.Home', component: 'anvil.DatePicker', line: 6 },
     ]);
 }));
+
+test('only constructing a Form brings its template children and their constructors into startup', () => withBrowser(async page => {
+    const { imported, registered, instance, named } = await page.evaluate(async () => {
+        const { BrowserAnalysisSession } = await import('/session.mjs');
+        const session = new BrowserAnalysisSession({ rootUri: 'file:///app', files: {
+            '/app/anvil.yaml': 'package_name: Main\nstartup: {type: module, module: start}',
+            '/app/client_code/__init__.py': '',
+            '/app/client_code/start.py': '',
+            '/app/client_code/Home.py': 'class Home: pass',
+            '/app/client_code/Home.yaml': 'class_name: Home\ncontainer: {type: "form:Base"}\ncomponents: [{type: "form:Child", name: child}]',
+            '/app/client_code/Base.py': 'class Base: pass',
+            '/app/client_code/Base.yaml': 'class_name: Base\ncontainer: {type: ColumnPanel}',
+            '/app/client_code/Child.py': 'class Child:\n    def __init__(self):\n        import math',
+            '/app/client_code/Child.yaml': 'class_name: Child\ncontainer: {type: ColumnPanel}\ncomponents: [{type: DatePicker, name: deadline}]',
+        } });
+        try {
+            const trace = async statement => {
+                const source = 'from anvil import open_form, Button\nfrom .Home import Home as Landing\n' + statement;
+                await session.changeDocument('file:///app/client_code/start.py', source);
+                return (await session.query('anvil/getClientImportGraph', { followConstructors: true })).result;
+            };
+            return {
+                imported: await trace(''),
+                registered: await trace('Button().set_event_handler("click", lambda **e: open_form("Home"))'),
+                instance: await trace('open_form(Landing())'),
+                named: await trace('open_form("Home")'),
+            };
+        } finally { session.dispose(); }
+    });
+    for (const graph of [imported, registered]) {
+        assert.deepEqual(graph.startup, ['Main.Base', 'Main.Home', 'Main.start']);
+        assert.deepEqual(graph.startupComponents, []);
+        assert.deepEqual(graph.startupImports, {});
+    }
+    for (const graph of [instance, named]) {
+        assert.deepEqual(graph.startup, ['Main.Base', 'Main.Child', 'Main.Home', 'Main.start']);
+        assert.deepEqual(graph.startupComponents, [{ module: 'Main.Child', component: 'anvil.DatePicker', field: 'deadline' }]);
+        assert.deepEqual(graph.startupImports['Main.Child'].stdlib, ['math']);
+    }
+}));

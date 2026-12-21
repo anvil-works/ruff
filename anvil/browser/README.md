@@ -433,7 +433,10 @@ components. It classifies references inside function bodies as deferred.
 With `followConstructors: true`, the startup prediction also follows calls
 that ty resolves at module scope and in Form constructors, including calls
 on designer components. Registering a callback alone does not count as
-calling it. `startupImports` records the extra client and standard library
+calling it, including when the callback is a lambda. Both `open_form("Home")`
+and `open_form(Home())` construct the Form. Importing its class loads its
+base class, but its child components wait until construction.
+`startupImports` records the extra client and standard library
 imports by the module containing the called function. The per-module
 dependency lists stay unchanged. `startupComponents` reports DatePickers
 on constructed Forms (with their field names) and calls to Anvil's

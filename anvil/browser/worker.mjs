@@ -1910,10 +1910,55 @@ function renameContext() {
     };
 }
 
-// The type cache follows every possible input. Delivery only needs real client
-// sources, and a reference inside a function is a hint for a later import.
+// A graph request can share a worker with an open server editor.
 function clientImportGraph({ entryPoints = [], followConstructors = false }) {
-    if (isServer) prepareApp(false);
+    const originalEnvironment = isServer;
+    try {
+        if (isServer) prepareApp(false);
+        const graph = collectClientImports(followConstructors);
+        return { modules: graph.modules, ...traceStartup(graph, entryPoints) };
+    } finally {
+        if (isServer !== originalEnvironment) prepareApp(originalEnvironment);
+    }
+}
+
+// A template's children are set up when the Form is constructed. Importing
+// the class alone must not run their constructors or suggest their modules.
+function templateDependencies(form, names, available) {
+    const imports = new Set();
+    const children = new Set();
+    const datePickers = [];
+    let base;
+    const resolve = type => {
+        const target = formPropertyTarget(type, form, formCatalogue, dependencyRoots);
+        return target ? names.get(pathForUri(target.uri)) : type;
+    };
+    visitForm(form.data, node => {
+        if (['DatePicker', 'anvil.DatePicker'].includes(node.type)) datePickers.push(node.name);
+        // Setting item_template imports the row Form even when there are no rows.
+        if (['RepeatingPanel', 'anvil.RepeatingPanel'].includes(node.type)) {
+            const row = resolve(node.properties?.item_template);
+            if (available.has(row)) imports.add(row);
+        }
+        // UI libraries can export a component from a plain client module.
+        const child = resolve(node.type?.replace(/^form:/, ''));
+        if (available.has(child)) {
+            // The custom container is the Python base class, needed at import time.
+            if (node === form.data.container) base = child;
+            else imports.add(child);
+            children.add(child);
+        }
+    });
+    return { imports, children, datePickers, base };
+}
+
+const definitionKey = (path, pos) => `${path}:${pos.line}:${pos.character}`;
+
+function importScope(module, handle, kind) {
+    return { module, handle, kind, imports: new Set(), stdlib: new Set(), forms: new Set(), calls: [] };
+}
+
+function collectClientImports(followConstructors) {
     const base = JSON.parse(preparedRootsJson)[0];
     const names = new Map();
     for (const [canonical, original] of origins) {
@@ -1922,135 +1967,128 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
         // The runner creates the top-level app and dependency packages itself.
         if (name.includes('.')) names.set(original, name);
     }
-
     const available = new Set(names.values());
     const packages = new Set(Object.values(appConfigs).map(config => config.package_name ?? 'main_app_package'));
     const forms = new Map(formCatalogue.map(form => [pathForUri(form.uri), form]));
     const modules = {};
-    const moduleBodies = new Map();
-    const constructors = new Map();
+    const bodies = new Map();
+    const templates = new Map();
     const functions = new Map();
-    const key = (path, pos) => `${path}:${pos.line}:${pos.character}`;
+    const formDefinitions = new Map();
     for (const [path, name] of names) {
-        const eager = new Set();
-        const stdlib = new Set();
-        const deferred = new Set();
-        const body = { module: name, imports: eager, stdlib, forms: new Set(), datePickers: [] };
-        moduleBodies.set(name, body);
-        const parent = name.slice(0, name.lastIndexOf('.'));
-        if (available.has(parent)) eager.add(parent);
-        const form = forms.get(path);
-        if (form) visitForm(form.data, node => {
-            if (['DatePicker', 'anvil.DatePicker'].includes(node.type)) body.datePickers.push(node.name);
-            // Setting item_template imports the row Form even when the panel has no items.
-            if (['RepeatingPanel', 'anvil.RepeatingPanel'].includes(node.type)) {
-                const row = formPropertyTarget(node.properties?.item_template, form, formCatalogue, dependencyRoots);
-                const module = row && names.get(pathForUri(row.uri));
-                if (module && module !== name) eager.add(module);
-            }
-            // UI libraries can export a component from a plain client module.
-            const type = node.type?.replace(/^form:/, '');
-            const target = formPropertyTarget(type, form, formCatalogue, dependencyRoots);
-            const dependency = target ? names.get(pathForUri(target.uri)) : type;
-            if (available.has(dependency) && dependency !== name) {
-                eager.add(dependency);
-                body.forms.add(dependency);
-            }
-        });
         const handle = handles.get(projections.get(path));
         const source = workspace.sourceText(handle);
+        const body = importScope(name, handle, 'module');
+        bodies.set(name, body);
+        const parent = name.slice(0, name.lastIndexOf('.'));
+        if (available.has(parent)) body.imports.add(parent);
+
         const scopes = JSON.parse(clientLoadScopes(source));
-        const before = (a, b) => a.line < b.line || a.line === b.line && a.character <= b.character;
-        if (followConstructors) {
-            body.handle = handle;
-            body.calls = [];
-            for (const fn of scopes.deferred) {
-                fn.handle = handle;
-                fn.module = name;
-                fn.stdlib = new Set();
-                fn.imports = new Set();
-                fn.forms = new Set();
-                fn.calls = [];
-                functions.set(key(path, fn.definition), fn);
+        const deferred = scopes.deferred.map(range => {
+            const scope = importScope(name, handle, 'function');
+            if (followConstructors) functions.set(definitionKey(path, range.definition), scope);
+            return { range, scope };
+        });
+        const form = forms.get(path);
+        if (form) {
+            const template = templateDependencies(form, names, available);
+            templates.set(name, template);
+            if (template.base) body.imports.add(template.base);
+            if (followConstructors) {
+                const facts = sourceFacts(source);
+                const cls = facts.classes.find(cls => cls.owner === null && cls.name === formClasses.get(path));
+                if (cls) {
+                    formDefinitions.set(definitionKey(path, cls.range.start), name);
+                    const init = facts.functions.find(fn => fn.owner === cls.id && fn.name === '__init__');
+                    if (init) template.init = functions.get(definitionKey(path, init.range.start));
+                }
             }
         }
-        if (followConstructors && form) {
-            const facts = sourceFacts(source);
-            const cls = facts.classes.find(cls => cls.owner === null && cls.name === formClasses.get(path));
-            const init = cls && facts.functions.find(fn => fn.owner === cls.id && fn.name === '__init__');
-            if (init) constructors.set(name, functions.get(key(path, init.range.start)));
-        }
+
         const scopeAt = position => {
-            const inside = range => before(range.start, position) && before(position, range.end);
+            const inside = range => positionBefore(range.start, position) && positionBefore(position, range.end);
             if (scopes.typeOnly.some(inside)) return;
-            return scopes.deferred.findLast(inside) ?? body;
-        };
-        const record = (target, scope) => {
-            if (!target || target === name) return;
-            scope.imports?.add(target);
-            if (scope !== body) deferred.add(target);
+            return deferred.findLast(fn => inside(fn.range))?.scope ?? body;
         };
         for (const imported of importsFor(source)) {
             for (const position of imported.positions) {
                 const scope = scopeAt(position);
                 if (!scope) continue;
                 if (imported.stdlib && !imported.relative && !packages.has(imported.module.split('.')[0])) {
-                    scope.stdlib?.add(imported.module);
+                    scope.stdlib.add(imported.module);
                 }
                 for (const target of definitionTargets(handle, position)) {
-                    if (target.uri.startsWith('file:')) record(names.get(pathForUri(target.uri)), scope);
+                    if (!target.uri.startsWith('file:')) continue;
+                    const dependency = names.get(pathForUri(target.uri));
+                    if (dependency && dependency !== name) scope.imports.add(dependency);
                 }
             }
         }
         for (const call of callsFor(source).arguments) {
             const scope = scopeAt(call.position);
             if (!scope) continue;
-            scope.calls?.push(call.position);
+            if (followConstructors) scope.calls.push(call.position);
             const arg = call.values.find(value => value.index === 0 || value.keyword === 'form');
             if (!arg?.literal || arg.literal.value.includes(':') || apiFunction(handle, call.position) !== 'open_form') continue;
-            const form = formPropertyTarget(arg.literal.value, { root }, formCatalogue, dependencyRoots);
-            const target = form && names.get(pathForUri(form.uri));
-            if (target) {
-                record(target, scope);
-                scope.forms?.add(target);
+            const target = formPropertyTarget(arg.literal.value, { root }, formCatalogue, dependencyRoots);
+            const opened = target && names.get(pathForUri(target.uri));
+            if (opened) {
+                if (opened !== name) scope.imports.add(opened);
+                scope.forms.add(opened);
             }
         }
-        modules[name] = { eager: [...eager].sort(), deferred: [...deferred].filter(dep => !eager.has(dep)).sort() };
-        if (stdlib.size) modules[name].stdlib = [...stdlib].sort();
+        // The per-Form delivery plan includes its template. The startup walk
+        // below distinguishes importing the module from showing the Form.
+        const eager = new Set([...body.imports, ...(templates.get(name)?.imports ?? [])]);
+        eager.delete(name);
+        const later = new Set(deferred.flatMap(fn => [...fn.scope.imports]));
+        modules[name] = { eager: [...eager].sort(), deferred: [...later].filter(dep => !eager.has(dep)).sort() };
+        if (body.stdlib.size) modules[name].stdlib = [...body.stdlib].sort();
     }
+    return { modules, bodies, templates, functions, formDefinitions };
+}
 
-    const main = appConfigs[root];
-    const start = main.startup?.module ?? main.startup_form;
-    const startup = new Set(entryPoints.filter(name => available.has(name)));
-    if (start) startup.add(`${main.package_name ?? 'main_app_package'}.${start}`);
-    for (const app of Object.values(appConfigs)) {
-        if (app.client_init_module) startup.add(`${app.package_name ?? 'main_app_package'}.${app.client_init_module}`);
-    }
-    // Importing a module does not construct its Form. Only follow constructors
-    // for the landing Form, template components and literal open_form calls.
-    const pending = new Set();
+function traceStartup({ bodies, templates, functions, formDefinitions }, entryPoints) {
+    const startup = new Set();
     const startupComponents = [];
+    const pending = new Set();
     const constructed = new Set();
-    const construct = name => {
+    function load(name) {
+        startup.add(name);
+        const body = bodies.get(name);
+        if (body) pending.add(body);
+    }
+    function construct(name) {
         if (constructed.has(name)) return;
         constructed.add(name);
-        for (const field of moduleBodies.get(name)?.datePickers ?? []) {
+        load(name);
+        const template = templates.get(name);
+        if (!template) return;
+        for (const field of template.datePickers) {
             startupComponents.push({ module: name, component: 'anvil.DatePicker', field });
         }
-        const init = constructors.get(name);
-        if (init) pending.add(init);
-    };
-    for (const name of entryPoints) construct(name);
-    if (start && main.startup?.type !== 'module') construct(`${main.package_name ?? 'main_app_package'}.${start}`);
-    for (const name of startup) pending.add(moduleBodies.get(name));
+        if (template.init) pending.add(template.init);
+        for (const dependency of template.imports) load(dependency);
+        for (const child of template.children) construct(child);
+    }
+
+    for (const name of entryPoints) if (bodies.has(name)) construct(name);
+    const main = appConfigs[root];
+    const start = main.startup?.module ?? main.startup_form;
+    if (start) {
+        const name = `${main.package_name ?? 'main_app_package'}.${start}`;
+        if (main.startup?.type === 'module') load(name);
+        else construct(name);
+    }
+    for (const app of Object.values(appConfigs)) {
+        if (app.client_init_module) load(`${app.package_name ?? 'main_app_package'}.${app.client_init_module}`);
+    }
+
+    // Iterating the set visits newly reached scopes once, including cycles.
     for (const scope of pending) {
-        if (!scope) continue;
-        for (const name of scope.imports) {
-            startup.add(name);
-            pending.add(moduleBodies.get(name));
-        }
+        for (const name of scope.imports) load(name);
         for (const name of scope.forms) construct(name);
-        for (const position of scope.calls ?? []) {
+        for (const position of scope.calls) {
             if (apiFunction(scope.handle, position) === 'DatePicker') {
                 startupComponents.push({ module: scope.module, component: 'anvil.DatePicker', line: position.line + 1 });
                 continue;
@@ -2060,20 +2098,24 @@ function clientImportGraph({ entryPoints = [], followConstructors = false }) {
                 const path = pathForUri(target.uri);
                 const pos = target.range.start;
                 const projected = sourceMaps.get(projections.get(path))?.position(pos) ?? pos;
-                const fn = functions.get(key(path, projected));
+                const key = definitionKey(path, projected);
+                const form = formDefinitions.get(key);
+                if (form) construct(form);
+                const fn = functions.get(key);
                 if (fn) pending.add(fn);
             }
         }
     }
+
     // Keep imports caused by startup calls separate from ordinary module imports.
     const startupImports = {};
-    for (const fn of pending) {
-        if (!fn?.definition || !(fn.imports.size || fn.stdlib.size)) continue;
-        const imports = startupImports[fn.module] ??= { eager: [], stdlib: [] };
-        imports.eager.push(...fn.imports);
-        imports.stdlib.push(...fn.stdlib);
+    for (const scope of pending) {
+        if (scope.kind !== 'function' || !(scope.imports.size || scope.stdlib.size)) continue;
+        const imports = startupImports[scope.module] ??= { eager: [], stdlib: [] };
+        imports.eager = [...new Set([...imports.eager, ...scope.imports])].sort();
+        imports.stdlib = [...new Set([...imports.stdlib, ...scope.stdlib])].sort();
     }
-    return { modules, startup: [...startup].sort(), startupImports, startupComponents };
+    return { startup: [...startup].sort(), startupImports, startupComponents };
 }
 
 function definitionTargets(handle, position) {

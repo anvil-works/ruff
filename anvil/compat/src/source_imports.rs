@@ -1,7 +1,7 @@
 //! Import positions and clauses for inferred-declaration tracking and resource moves.
 //! Ty resolves the modules; this visitor only supplies Python syntax.
 use crate::positions::Positions;
-use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Identifier, PySourceType, PythonVersion, Stmt};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_python_stdlib::sys::is_known_standard_library;
@@ -233,5 +233,15 @@ impl<'ast> Visitor<'ast> for LoadScopes<'_> {
         walk_stmt(self, statement);
     }
 
-    fn visit_expr(&mut self, _expression: &'ast Expr) {}
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        // Registering a lambda callback evaluates its defaults but skips its body.
+        if let Expr::Lambda(lambda) = expression {
+            self.deferred.push(json!({
+                "definition": self.positions.at(lambda.start()),
+                "start": self.positions.at(lambda.body.start()),
+                "end": self.positions.at(lambda.body.end()),
+            }));
+        }
+        walk_expr(self, expression);
+    }
 }
